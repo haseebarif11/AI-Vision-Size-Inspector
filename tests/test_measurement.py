@@ -1,0 +1,215 @@
+"""Geometry, scale, and segmentation checks against synthetic ground truth.
+
+Tolerances are for raster contours, not a claim about a phone photograph.
+A filled shape's contour usually sits about one pixel inside the painted span.
+"""
+
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+import pytest
+
+from core.calibration import calibrate_rectangle, calibrate_two_point, rectify
+from core.errors import VisionError
+from core.garment_measurement import estimate_garment, measure_manual
+from core.geometry import area, axis_aligned_box, euclidean, perimeter, rotated_box
+from core.measurement_models import UNCALIBRATED_BANNER
+from core.pipeline import distance_measurement, inspect_frame, measure_geometry
+from core.segmentation import segment
+from tests.synthetic_images import (
+    circle_scene,
+    clipped_scene,
+    crisp_params,
+    flat_shirt,
+    low_contrast_scene,
+    many_objects_scene,
+    perspective_scene,
+    rectangle_scene,
+    rotated_rectangle_scene,
+)
+
+
+def _named(report, name):
+    return next(item for item in report.measurements if item.name == name)
+
+
+def test_two_point_scale_converts_pixels_to_centimetres():
+    profile = calibrate_two_point((20, 40), (220, 40), 10.0, image_size=(400, 300), camera_id="test-cam")
+    assert profile.valid
+    assert profile.perspective_corrected is False
+    assert profile.pixels_per_cm == pytest.approx(20.0)
+    assert profile.scale_length(100) == pytest.approx(5.0)
+    assert profile.scale_area(400) == pytest.approx(1.0)
+    assert profile.camera_id == "test-cam"
+    assert profile.method == "two_point"
+
+
+def test_axis_aligned_rectangle_matches_known_pixel_size():
+    image, truth = rectangle_scene()
+    result = segment(image, crisp_params())
+    assert result.status.value == "ok"
+    assert result.accuracy_claim is True
+    assert result.object_count == 1
+    _x, _y, width, height = axis_aligned_box(result.contour)
+    assert abs(width - truth["width"]) <= 2
+    assert abs(height - truth["height"]) <= 2
+    profile = calibrate_two_point((0, 0), (100, 0), 10.0, image_size=(400, 300))
+    _working, bundle = inspect_frame(image, crisp_params(), profile, source_name="rectangle", camera_id="synthetic")
+    geometry = bundle.geometry
+    assert geometry is not None
+    assert geometry.axis_width_cm == pytest.approx(width / 10.0)
+    assert geometry.axis_height_cm == pytest.approx(height / 10.0)
+    assert abs(geometry.axis_width_cm - 20.0) <= 0.2
+    assert abs(geometry.axis_height_cm - 10.0) <= 0.2
+    assert geometry.area_px == pytest.approx(200 * 100, rel=0.03)
+    assert geometry.perimeter_px == pytest.approx(2 * (200 + 100), rel=0.03)
+    assert geometry.orientation_deg == pytest.approx(0.0, abs=1.0)
+    assert _named(geometry, "area").approximate is True
+    assert _named(geometry, "aspect_ratio").value_px == pytest.approx(2.0, abs=0.05)
+
+
+def test_rotated_rectangle_length_width_and_orientation():
+    image, truth = rotated_rectangle_scene(25.0)
+    result = segment(image, crisp_params())
+    assert result.accuracy_claim is True
+    _center, (length, width), angle, _corners = rotated_box(result.contour)
+    assert length == pytest.approx(truth["length"], abs=6.0)
+    assert width == pytest.approx(truth["width"], abs=6.0)
+    assert angle == pytest.approx(truth["angle_deg"], abs=4.0)
+    geometry = measure_geometry(result, None)
+    assert geometry.rotated_length_cm is None
+    assert UNCALIBRATED_BANNER in geometry.notes[0]
+
+
+def test_circle_area_perimeter_and_equivalent_diameter():
+    image, truth = circle_scene(60)
+    result = segment(image, crisp_params())
+    assert result.accuracy_claim is True
+    # Raster contours overstate a circle's perimeter and slightly miss its area.
+    assert area(result.contour) == pytest.approx(truth["area"], rel=0.05)
+    assert perimeter(result.contour) == pytest.approx(truth["perimeter"], rel=0.12)
+    geometry = measure_geometry(result, None)
+    expected_diameter = 2.0 * math.sqrt(area(result.contour) / math.pi)
+    assert geometry.descriptors.equivalent_diameter_px == pytest.approx(expected_diameter, rel=0.01)
+    assert geometry.descriptors.circularity > 0.85
+    assert _named(geometry, "equivalent_diameter").approximate is True
+    assert _named(geometry, "equivalent_diameter").value_cm is None
+
+
+def test_perspective_rectification_preserves_object_scale():
+    image, corners, truth = perspective_scene()
+    profile = calibrate_rectangle(
+        corners,
+        truth["width_cm"],
+        truth["height_cm"],
+        image_size=(image.shape[1], image.shape[0]),
+        camera_id="overhead",
+    )
+    assert profile.valid
+    assert profile.perspective_corrected is True
+    assert profile.homography is not None
+    rectified = rectify(image, profile)
+    assert rectified.shape[1] == profile.output_size[0]
+    assert rectified.shape[0] == profile.output_size[1]
+    _working, bundle = inspect_frame(
+        image,
+        crisp_params(),
+        profile,
+        source_name="warped-plane",
+        camera_id="overhead",
+    )
+    geometry = bundle.geometry
+    assert geometry is not None and geometry.accuracy_claim
+    assert geometry.perspective_corrected is True
+    length_cm = geometry.rotated_length_cm
+    width_cm = geometry.rotated_width_cm
+    assert length_cm == pytest.approx(truth["object_length_cm"], abs=0.45)
+    assert width_cm == pytest.approx(truth["object_width_cm"], abs=0.45)
+
+
+def test_two_point_distance_and_manual_garment_endpoints():
+    profile = calibrate_two_point((0, 0), (50, 0), 5.0)
+    distance = distance_measurement((10, 20), (10, 120), profile)
+    assert distance.method == "MANUAL"
+    assert distance.value_px == pytest.approx(100.0)
+    assert distance.value_cm == pytest.approx(10.0)
+    assert distance.valid and distance.physical_valid
+    chest = measure_manual("chest_width", (5, 5), (85, 5), profile, label="Chest width")
+    assert chest.method == "MANUAL"
+    assert chest.value_cm == pytest.approx(8.0)
+    assert chest.points == [(5.0, 5.0), (85.0, 5.0)]
+    unscaled = measure_manual("sleeve_length_left", (0, 0), (30, 40), None, label="Sleeve length (left)")
+    assert unscaled.value_cm is None
+    assert unscaled.physical_valid is False
+    assert UNCALIBRATED_BANNER in unscaled.quality_note
+    collapsed = measure_manual("neck", (4, 4), (4, 4), profile, label="Neck")
+    assert collapsed.valid is False
+    assert collapsed.value_cm is None
+
+
+def test_shirt_landmarks_are_not_the_outer_bounding_box():
+    image = flat_shirt()
+    result = segment(image, crisp_params())
+    assert result.accuracy_claim is True, result.message
+    profile = calibrate_two_point((0, 0), (100, 0), 10.0, image_size=(image.shape[1], image.shape[0]))
+    garment = estimate_garment(result.mask, result.contour, profile, segmentation_reliable=True)
+    by_name = {item.name: item for item in garment}
+    chest = by_name["chest_width"]
+    assert chest.method == "AUTO"
+    assert chest.approximate is True
+    assert chest.value_px is not None
+    _x, _y, outer_w, _h = axis_aligned_box(result.contour)
+    assert chest.value_px < outer_w * 0.7
+    assert "bounding-box" in chest.quality_note.lower() or "torso" in chest.quality_note.lower()
+    assert by_name["body_length"].method == "AUTO"
+    assert by_name["shoulder_width"].method == "AUTO"
+    assert by_name["sleeve_length_left"].method == "AUTO"
+    assert by_name["sleeve_length_right"].method == "AUTO"
+    assert by_name["sleeve_length_left"].value_px < outer_w
+    assert by_name["neck"].method == "UNAVAILABLE"
+    for item in garment:
+        if item.method == "AUTO":
+            assert item.value_cm is not None
+            assert item.physical_valid
+
+
+def test_plain_rectangle_is_not_reported_as_a_shirt():
+    image, truth = rectangle_scene()
+    result = segment(image, crisp_params())
+    garment = estimate_garment(result.mask, result.contour, None, segmentation_reliable=True)
+    assert all(item.method == "UNAVAILABLE" for item in garment)
+    assert all(item.value_px is None for item in garment)
+    chest = next(item for item in garment if item.name == "chest_width")
+    assert "bounding-box" in chest.quality_note.lower()
+    assert truth["width"] != chest.value_px
+
+
+def test_uncalibrated_inspection_hides_centimetres():
+    image, _truth = rectangle_scene()
+    _working, bundle = inspect_frame(image, crisp_params(), None, source_name="bare", camera_id=None)
+    assert bundle.calibrated is False
+    assert bundle.geometry is not None
+    assert bundle.geometry.axis_width_cm is None
+    assert bundle.geometry.area_cm2 is None
+    assert any(UNCALIBRATED_BANNER in note for note in bundle.warnings)
+    width = _named(bundle.geometry, "rotated_length")
+    assert width.value_cm is None
+    assert width.physical_valid is False
+    assert UNCALIBRATED_BANNER in width.quality_note
+
+
+def test_direct_contour_geometry_is_exact():
+    contour = np.array([[[10, 20]], [[210, 20]], [[210, 80]], [[10, 80]]], dtype=np.float32)
+    # OpenCV boundingRect covers inclusive pixel indices, so vertices at
+    # x=10 and x=210 produce a 201-pixel box. Edge length stays 200.
+    assert axis_aligned_box(contour) == (10, 20, 201, 61)
+    assert area(contour) == pytest.approx(12000.0)
+    assert perimeter(contour) == pytest.approx(520.0)
+    _center, (length, width), angle, _corners = rotated_box(contour)
+    assert length == pytest.approx(200.0, abs=0.2)
+    assert width == pytest.approx(60.0, abs=0.2)
+    assert angle == pytest.approx(0.0, abs=0.2)
+    assert euclidean((0, 0), (3, 4)) == pytest.approx(5.0)
