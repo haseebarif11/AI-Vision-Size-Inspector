@@ -4,21 +4,34 @@ from __future__ import annotations
 
 import csv
 import json
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 
+import pandas as pd
+import cv2
 import streamlit as st
 
 from config.settings import PROJECT_ROOT
 from core.annotation import AnnotationOptions, annotate
 from core.calibration import aruco_available, calibrate_aruco, calibrate_fixed_table, calibrate_rectangle, calibrate_two_point
-from core.camera import capture_webcam_frame, read_video_frame, video_properties
+from core.camera import capture_remote_stream_frame, capture_webcam_frame, read_video_frame, validate_remote_stream_url, video_properties
+from core.decision_engine import COMPLIANCE_SCORE_DEFINITION, evaluate_inspection, match_dimension_key
 from core.errors import VisionError
 from core.garment_measurement import GARMENT_FIELDS, measure_manual
 from core.image_processing import ALLOWED_VIDEO_EXTENSIONS, encode_png, load_image_bytes, validate_image, write_png
+from core.inspection_overlay import render_inspection_overlay
+from core.inspection_service import execute_and_record_inspection
 from core.measurement_models import UNCALIBRATED_BANNER, SegmentationParams
 from core.persistence import save_profile
 from core.pipeline import distance_measurement, inspect_frame
+from database.engine import get_db_session, init_db
+from database.repositories import (
+    InspectionRepository,
+    ProductRepository,
+    ProductVariantRepository,
+    SpecificationRepository,
+)
 from ui.components import collect_points, format_measurement, guard, measurement_table, show_bgr
 from ui.styles import banner
 
@@ -27,8 +40,8 @@ def render_studio() -> None:
     st.title("Measurement studio")
     st.caption("Load a frame, calibrate the plane, then process. A capture is not measured until you ask.")
     status = st.empty()
-    capture, calibrate, segment_tab, measure_tab, garment_tab, review = st.tabs(
-        ["1. Capture", "2. Calibrate", "3. Segment", "4. Measure", "5. Garment", "6. Review"]
+    capture, calibrate, segment_tab, measure_tab, garment_tab, review, qc_tab = st.tabs(
+        ["1. Capture", "2. Calibrate", "3. Segment", "4. Measure", "5. Garment", "6. Review", "7. Quality Inspection"]
     )
     with capture:
         _capture_tab()
@@ -42,6 +55,8 @@ def render_studio() -> None:
         _garment_tab()
     with review:
         _review_tab()
+    with qc_tab:
+        _quality_inspection_tab()
     with status.container():
         _status_row()
 
@@ -53,7 +68,12 @@ def _status_row() -> None:
     cols = st.columns(4)
     cols[0].metric("Frame", "Loaded" if image is not None else "None")
     if image is not None:
-        cols[0].caption(f"{image.shape[1]}×{image.shape[0]} · {st.session_state.get('source_name', '')}")
+        captured = st.session_state.get("capture_timestamp")
+        captured_text = datetime.fromtimestamp(captured, tz=timezone.utc).isoformat(timespec="seconds") if captured else "timestamp unavailable"
+        cols[0].caption(
+            f"{image.shape[1]}×{image.shape[0]} · {st.session_state.get('capture_source_type', 'unknown')} · "
+            f"camera {st.session_state.get('camera_id') or 'n/a'} · {captured_text}"
+        )
     if calibration is not None and calibration.valid:
         cols[1].metric("Calibration", calibration.method)
         cols[1].caption(f"{calibration.pixels_per_cm:.2f} px/cm")
@@ -69,6 +89,12 @@ def _status_row() -> None:
 
 def _capture_tab() -> None:
     settings = st.session_state.settings
+    st.selectbox(
+        "Inspection object category",
+        ["sportswear", "garment", "packaging", "manufacturing", "agriculture", "custom"],
+        key="inspection_object_category",
+        help="Controls garment-only landmark tools. The selected product's stored category is authoritative when saving a QC inspection.",
+    )
     st.subheader("Photograph")
     upload = st.file_uploader("PNG, JPG, or JPEG", type=["png", "jpg", "jpeg"])
     if upload is not None and st.button("Use uploaded photograph", type="primary"):
@@ -113,6 +139,27 @@ def _capture_tab() -> None:
             if checked is not None:
                 _store_frame(checked, f"webcam-{settings.camera_index}", f"{settings.camera_name}:{settings.camera_index}")
                 st.success("Webcam frame stored. It has not been measured yet.")
+    st.subheader("Private-network RTSP/HTTP camera")
+    st.caption("Only private, loopback, link-local or .local camera hosts are allowed. Public hosts and embedded credentials are refused. One-shot and 2-second periodic snapshots use a bounded read timeout.")
+    stream_url = st.text_input("Camera stream URL", key="remote_stream_url", placeholder="rtsp://192.168.1.20:554/stream")
+    stream_col, preview_col = st.columns(2)
+    if stream_col.button("Grab one remote camera frame"):
+        try:
+            raw_frame, camera_id = capture_remote_stream_frame(stream_url)
+            checked = validate_image(raw_frame, min_edge=settings.min_edge, max_edge=settings.max_edge)
+            _store_frame(checked, f"remote-stream:{camera_id}", camera_id)
+            st.success("One frame captured. Review and process it when ready; the stream was released.")
+        except VisionError as exc:
+            st.warning(exc.message)
+    if preview_col.button("Start 2-second snapshot preview"):
+        try:
+            validate_remote_stream_url(stream_url)
+            st.session_state.remote_preview_active = True
+            st.session_state.remote_preview_url = stream_url.strip()
+            st.success("Periodic snapshots started. No inspection records are created until you capture and save explicitly.")
+        except VisionError as exc:
+            st.warning(exc.message)
+    _remote_snapshot_preview()
     st.subheader("Video file")
     video = st.file_uploader("MP4 or other local video", type=["mp4", "m4v", "mov", "avi", "mkv"])
     if video is not None:
@@ -140,6 +187,11 @@ def _capture_tab() -> None:
                         if checked is not None:
                             _store_frame(checked, f"{video.name}#frame{index}", f"video:{video.name}")
                             st.success(f"Stored frame {index}. Process it when you are ready.")
+    if st.session_state.get("capture_source_type", "").startswith("frigate"):
+        st.caption(f"Frigate source · camera {st.session_state.get('camera_id')} · captured {st.session_state.get('capture_timestamp')}")
+    reference_path = st.session_state.get("shape_reference_path")
+    if reference_path and Path(reference_path).is_file():
+        st.caption("A saved reference image is selected for the current product variant.")
     samples = sorted((PROJECT_ROOT / "data" / "samples").glob("*.png"))
     if samples:
         st.subheader("Synthetic samples")
@@ -379,6 +431,10 @@ def _measure_tab() -> None:
 
 
 def _garment_tab() -> None:
+    category = st.session_state.get("inspection_object_category", "sportswear")
+    if category not in {"sportswear", "garment"}:
+        st.info(f"Garment-specific landmarks are disabled for the {category} category. Use calibrated planar geometry and that product's category-specific specification instead.")
+        return
     inspection = st.session_state.get("inspection")
     working = st.session_state.get("working_bgr")
     if inspection is None or working is None:
@@ -466,6 +522,111 @@ def _review_tab() -> None:
     st.caption("The JSON and CSV files describe only the frame open in this session.")
 
 
+def _quality_inspection_tab() -> None:
+    """Run the real vision pipeline against an approved standard and persist its output."""
+    image = st.session_state.get("captured_bgr")
+    if image is None:
+        st.info("Capture or upload an image before starting a quality inspection.")
+        return
+    init_db()
+    with get_db_session() as session:
+        products = ProductRepository(session).list(active_only=True)
+        if not products:
+            st.info("Create a product and size variant, then add and approve its measurement standard.")
+            return
+        labels = {f"{p.product_name} ({p.item_code}) · {p.category}": p.id for p in products}
+        selected_label = st.selectbox("Product", list(labels), key="qc_product")
+        product_id = labels[selected_label]
+        variants = ProductVariantRepository(session).list(product_id=product_id, active_only=True)
+        if not variants:
+            st.info("This product has no active size variants.")
+            return
+        variant_labels = {f"{v.size} · {v.SKU}" : v.id for v in variants}
+        variant_label = st.selectbox("Size / SKU", list(variant_labels), key="qc_variant")
+        variant_id = variant_labels[variant_label]
+        specs = SpecificationRepository(session).list(product_variant_id=variant_id, status="APPROVED")
+        if not specs:
+            st.warning("No approved standard exists for this variant. Draft standards cannot be used for production decisions.")
+            return
+        spec_labels = {f"{s.standard_name} · Rev {s.revision} · {s.customer.name if s.customer else 'Internal'}": s.id for s in specs}
+        spec_label = st.selectbox("Approved standard", list(spec_labels), key="qc_spec")
+        spec = SpecificationRepository(session).get(spec_labels[spec_label])
+        saved_category = spec.product_variant.product.category.strip().lower()
+        if saved_category != st.session_state.get("inspection_object_category", "sportswear"):
+            st.warning(f"The selected product category is {saved_category!r}. It controls saved measurement eligibility and overrides the capture-step category selection.")
+        reference_image = None
+        if spec.product_variant.reference_image_path:
+            ref_path = PROJECT_ROOT / spec.product_variant.reference_image_path
+            if ref_path.is_file():
+                reference_image = cv2.imread(str(ref_path))
+                st.caption("A saved reference shape will be compared and attached as visual evidence when this inspection runs.")
+            else:
+                st.warning("This variant has a reference image path, but the file is missing.")
+        st.dataframe(pd.DataFrame([
+            {"Dimension": d.dimension_name, "Target": f"{d.target_cm:g} {d.unit}",
+             "Allowed": f"−{d.lower_tolerance_cm:g} / +{d.upper_tolerance_cm:g} {d.unit}",
+             "Required": "Yes" if d.required else "No", "Method": d.measurement_method}
+            for d in spec.dimensions
+        ]), use_container_width=True, hide_index=True)
+        st.caption("Measurements come from the existing segmentation, geometry, and garment landmark engine. No values are fabricated. Review manually selected garment landmarks before saving.")
+        operator = st.text_input("Operator", value="")
+        batch = st.text_input("Batch number (optional)")
+        line = st.text_input("Production line (optional)")
+        production_order = st.text_input("Production order (optional)")
+        work_order = st.text_input("Work order (optional)")
+        comments = st.text_area("Inspection comments (optional)")
+        calibration = st.session_state.get("calibration")
+        bundle = st.session_state.get("inspection")
+        calibrated = bool(calibration and calibration.valid)
+        if not calibrated:
+            st.warning("No valid calibration is active. Saving will record required dimensions as INCOMPLETE; it cannot issue dimensional PASS.")
+        if bundle is None:
+            st.info("Process the captured frame on the Segment tab, then return here.")
+            return
+        if not bundle.segmentation.measurement_allowed:
+            st.error(f"Segmentation was not accepted: {bundle.segmentation.message}. Correct the image/segmentation before recording a production inspection.")
+            return
+        st.success(f"Accepted outline · {bundle.segmentation.object_count} object(s) · {bundle.segmentation.message}")
+        if st.button("Evaluate and save inspection", type="primary"):
+            if not operator.strip():
+                st.error("Enter an operator name before saving.")
+                return
+            try:
+                record, decision, result_bundle, annotated, pdf_path = execute_and_record_inspection(
+                    session=session,
+                    captured_image=image,
+                    specification=spec,
+                    calibration=calibration,
+                    segmentation_params=st.session_state.get("seg_params") or SegmentationParams(),
+                    operator_name=operator,
+                    source_name=st.session_state.get("source_name") or "frame",
+                    camera_id=st.session_state.get("camera_id"),
+                    batch_number=batch or None,
+                    production_order=production_order or None,
+                    work_order=work_order or None,
+                    production_line=line or None,
+                    comments=comments or None,
+                    manual_measurements=st.session_state.get("manual_measurements") or {},
+                    source_type=st.session_state.get("capture_source_type") or _infer_source_type(st.session_state.get("source_name")),
+                    captured_at=datetime.fromtimestamp(st.session_state["capture_timestamp"], tz=timezone.utc) if st.session_state.get("capture_timestamp") else None,
+                    reference_image=reference_image,
+                )
+                st.session_state.last_saved_inspection = record.inspection_number
+                st.success(f"Saved {record.inspection_number}: {record.overall_status}. PDF report generated.")
+                st.image(annotated, caption="Saved inspection annotation", channels="BGR", use_container_width=True)
+                st.download_button("Download inspection PDF", pdf_path.read_bytes(),
+                                   file_name=f"{record.inspection_number}.pdf", mime="application/pdf")
+                st.dataframe(pd.DataFrame([
+                    {"Dimension": d.dimension_name, f"Target ({d.unit})": d.target_cm,
+                     f"Actual ({d.unit})": d.actual_cm, f"Deviation ({d.unit})": d.signed_deviation_cm,
+                     "Result": d.status, "Source": d.measurement_source}
+                    for d in decision.dimensions
+                ]), use_container_width=True, hide_index=True)
+            except Exception as exc:
+                session.rollback()
+                st.error(f"Inspection could not be saved: {exc}")
+
+
 def _process(calibration) -> None:
     image = st.session_state.get("captured_bgr")
     params = st.session_state.get("seg_params") or SegmentationParams()
@@ -531,10 +692,67 @@ def _store_frame(image, source_name: str, camera_id: str) -> None:
     st.session_state.captured_bgr = image
     st.session_state.source_name = source_name
     st.session_state.camera_id = camera_id
+    st.session_state.capture_timestamp = datetime.now(timezone.utc).timestamp()
+    if source_name.startswith("sample") or "synthetic" in source_name:
+        st.session_state.capture_source_type = "synthetic"
+    elif source_name.startswith("webcam") or "local-camera" in source_name:
+        st.session_state.capture_source_type = "local_webcam"
+    elif source_name.startswith("video:"):
+        st.session_state.capture_source_type = "video_frame"
+    elif source_name.startswith("remote-stream:"):
+        st.session_state.capture_source_type = "remote_camera"
+    elif source_name.startswith("upload:"):
+        st.session_state.capture_source_type = "image_upload"
+    elif source_name == st.session_state.settings.camera_name:
+        st.session_state.capture_source_type = "browser_camera"
     st.session_state.inspection = None
     st.session_state.working_bgr = None
     st.session_state.manual_measurements = {}
     st.session_state.distance_measurement = None
+
+
+@st.fragment(run_every=2.0)
+def _remote_snapshot_preview() -> None:
+    """Rate-limited snapshots; this fragment never creates inspection records."""
+    if not st.session_state.get("remote_preview_active"):
+        return
+    try:
+        frame, camera_id = capture_remote_stream_frame(
+            st.session_state.remote_preview_url, timeout_ms=1500
+        )
+        st.session_state.remote_preview_frame = frame
+        st.session_state.remote_preview_camera_id = camera_id
+        st.session_state.remote_preview_updated = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        st.image(frame, channels="BGR", caption=f"Periodic snapshot · {camera_id} · {st.session_state.remote_preview_updated}")
+        if st.button("Use latest snapshot for inspection", key="use_remote_preview"):
+            checked = validate_image(
+                frame,
+                min_edge=st.session_state.settings.min_edge,
+                max_edge=st.session_state.settings.max_edge,
+            )
+            _store_frame(checked, f"remote-stream:{camera_id}", camera_id)
+            st.success("Snapshot captured into the shared inspection pipeline. It will not be saved until you choose to save an inspection.")
+    except VisionError as exc:
+        st.warning(f"Periodic camera snapshot unavailable: {exc.message}")
+    if st.button("Stop snapshot preview", key="stop_remote_preview"):
+        st.session_state.remote_preview_active = False
+        st.session_state.pop("remote_preview_frame", None)
+        st.info("Snapshot preview stopped; each camera capture is released after use.")
+
+
+def _infer_source_type(source_name: str | None) -> str:
+    value = (source_name or "").lower()
+    if value.startswith("frigate:"):
+        return "frigate_snapshot"
+    if value.startswith("remote-stream:"):
+        return "remote_camera"
+    if value.startswith("video:"):
+        return "video_frame"
+    if value.startswith("webcam") or "local-camera" in value:
+        return "local_webcam"
+    if value.startswith("sample") or "synthetic" in value:
+        return "synthetic"
+    return "image_upload" if value else "unknown"
 
 
 def _merged_garment(inspection):

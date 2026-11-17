@@ -1,0 +1,22 @@
+services:
+  frigate:
+    # Pin to a tested release tag in production. This example follows current stable.
+    container_name: frigate
+    image: ghcr.io/blakeblackshear/frigate:stable
+    restart: unless-stopped
+    privileged: true
+    shm_size: "256mb"
+    ports:
+      - "8971:8971" # authenticated web UI/API
+      - "8554:8554" # RTSP restream
+      - "8555:8555/tcp" # WebRTC
+      - "8555:8555/udp"
+    volumes:
+      - ./frigate/config:/config
+      - ./frigate/storage:/media/frigate
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      FRIGATE_MQTT_USER: ${FRIGATE_MQTT_USER:-}
+      FRIGATE_MQTT_PASSWORD: ${FRIGATE_MQTT_PASSWORD:-}
+    devices:
+      - /dev/bus/usb:/dev/bus/usb # optional Coral; remove if unused

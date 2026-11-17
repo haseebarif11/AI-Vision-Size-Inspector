@@ -1,0 +1,24 @@
+mqtt:
+  enabled: false
+
+detectors:
+  cpu1:
+    type: cpu
+
+go2rtc:
+  streams:
+    # Replace with your camera's RTSP source; keep credentials in a protected config file.
+    sizing_demo_camera: rtsp://CAMERA_HOST:554/STREAM_PATH
+
+cameras:
+  sizing_demo_camera:
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/sizing_demo_camera
+          input_args: preset-rtsp-restream
+          roles: [detect]
+    detect:
+      enabled: true
+      width: 1280
+      height: 720
+      fps: 2
