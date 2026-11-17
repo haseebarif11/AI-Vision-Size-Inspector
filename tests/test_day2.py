@@ -93,6 +93,69 @@ def test_tolerances_boundaries_and_overall_incomplete_rules(db):
     assert evaluate_inspection([dim], {"overall_width": 52}, False).overall_status == "INCOMPLETE"
 
 
+def test_compliance_score_definition_and_missing_required_dimension_denominator(db):
+    session, _ = db
+    _, variant = catalog(session)
+    repo = SpecificationRepository(session)
+    spec = repo.create(variant.id, "Missing required score", "01")
+    passed = repo.add_dimension(spec.id, "Overall width", 52, 1, 1)
+    missing = repo.add_dimension(spec.id, "Body length", 70, 1, 1)
+
+    decision = evaluate_inspection([passed, missing], {"overall_width": 52})
+
+    assert decision.overall_status == "INCOMPLETE"
+    assert [item.status for item in decision.dimensions] == ["PASS", "UNAVAILABLE"]
+    assert decision.compliance_score == 50.0
+    assert decision.compliance_definition == (
+        "Compliance Score (%) = (number of PASS required dimensions / total number of required dimensions) * 100. "
+        "Required dimensions marked UNAVAILABLE remain in the denominator and contribute zero; optional dimensions are excluded. "
+        "If there are no required dimensions, the score is 0. "
+        "This is a strict engineering tolerance metric, not an AI confidence or statistical probability."
+    )
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected_status"),
+    [
+        (8.0, "PASS"),       # exact asymmetric lower boundary
+        (11.0, "PASS"),      # exact asymmetric upper boundary
+        (7.9999, "FAIL"),    # just below lower boundary
+        (11.0001, "FAIL"),   # just above upper boundary
+    ],
+)
+def test_asymmetric_tolerance_exact_and_slightly_outside_boundaries(actual, expected_status):
+    result = evaluate_dimension("Overall width", 10, 2, 1, actual)
+
+    assert result.lower_limit_cm == 8
+    assert result.upper_limit_cm == 11
+    assert result.status == expected_status
+
+
+def test_failure_explanations_measure_distance_from_each_limit():
+    below = evaluate_dimension("Overall width", 10, 2, 1, 7.9)
+    above = evaluate_dimension("Overall width", 10, 2, 1, 11.2)
+
+    assert below.status == "FAIL"
+    assert below.signed_deviation_cm == pytest.approx(-2.1)
+    assert below.quality_notes == "Below lower tolerance by 0.10 cm (min 8.00 cm)"
+    assert above.status == "FAIL"
+    assert above.signed_deviation_cm == pytest.approx(1.2)
+    assert above.quality_notes == "Exceeds upper tolerance by 0.20 cm (max 11.00 cm)"
+
+
+def test_display_rounding_does_not_change_boundary_decision():
+    just_inside = evaluate_dimension("Overall width", 10, 0.5, 0.3, 10.29999)
+    just_outside = evaluate_dimension("Overall width", 10, 0.5, 0.3, 10.30001)
+
+    # Both measurements display as 10.30, but the underlying values fall on
+    # opposite sides of the 10.30 upper limit.
+    assert f"{just_inside.actual_cm:.2f}" == f"{just_outside.actual_cm:.2f}" == "10.30"
+    assert just_inside.actual_cm == pytest.approx(10.29999)
+    assert just_inside.status == "PASS"
+    assert just_outside.actual_cm == pytest.approx(10.30001)
+    assert just_outside.status == "FAIL"
+
+
 def test_optional_dimension_failure_does_not_overturn_required_pass(db):
     session, _ = db
     _, variant = catalog(session)

@@ -18,7 +18,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--output",
-        default="AI Vision Size Inspector - Days 1-3 Complete.zip",
+        default="AI Vision Size Inspector - Complete Project.zip",
         help="ZIP path, relative to the project root unless absolute.",
     )
     args = parser.parse_args()
@@ -34,7 +34,11 @@ def main() -> None:
         folder = Path(directory)
         for filename in filenames:
             path = folder / filename
-            if path.resolve() == output or path.name in EXCLUDED_NAMES or path.name.endswith(".pyc"):
+            if (
+                path.resolve() == output
+                or path.name in EXCLUDED_NAMES
+                or path.name.endswith((".pyc", ".log"))
+            ):
                 continue
             # Don't carry the superseded archive inside the replacement release.
             if path.suffix.lower() == ".zip":

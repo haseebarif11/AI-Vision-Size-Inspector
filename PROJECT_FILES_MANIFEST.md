@@ -1,30 +1,37 @@
-# Project archive contents — Days 1, 2 and 3
+# Complete Project ZIP Manifest
 
-This archive is the complete current project tree for all three development days, not a Day 3 patch archive. It preserves the existing app and SQLite history.
+Release archive: **AI Vision Size Inspector - Complete Project.zip**
 
-## Day 1 — Vision measurement foundation
+The archive contains the portable Days 1–3 application under a single `Sizing app/` root folder. It includes all application source, UI, database code, requirements, configuration examples, documentation, automated tests, sample input images, the existing SQLite database, and preserved sample PDF reports.
 
-- `core/calibration.py`, `core/geometry.py`, `core/segmentation.py`, `core/image_processing.py`, `core/pipeline.py`, `core/garment_measurement.py`, `core/annotation.py`
-- `ui/studio.py`, `ui/components.py`, `ui/styles.py`, `config/settings.py`, `app.py`
-- `data/samples/` synthetic scenes, `DAY1_VALIDATION.md`
+## Included at the project root
 
-## Day 2 — Product, standards and inspection management
+- `app.py`, `requirements.txt`, `pytest.ini`, `.env.example`, `.gitignore`, `.gitattributes`
+- `README.md`, `INSTALLATION_WINDOWS.md`, `USER_GUIDE.md`
+- `COMPLETE_PROJECT_REPORT.md`, `PROJECT_FILES_MANIFEST.md`
+- Day 1/Day 3 validation, requirement coverage, limitation, correction and test reports
+- Optional Frigate Compose and configuration examples
 
-- `database/` SQLite engine, models, seed and repositories
-- `core/decision_engine.py`, `core/inspection_service.py`, `core/inspection_overlay.py`, `core/reporting.py`, `core/persistence.py`
-- `ui/pages.py` product catalog, standard library, history, reports and analytics
-- Existing `data/inspection_desk.db`, historical `data/reports/*.pdf`, `PRE_DAY3_CORRECTIONS.md`
-- Regression suites in `tests/`, including persistence, tolerance, migration, PDF, and end-to-end inspection checks
+## Included folders
 
-## Day 3 — Integration and final checks
+- `config/` application settings
+- `core/` vision, calibration, measurement, decision, inspection, reference comparison and reporting logic
+- `database/` SQLite models, initialization/migration and repositories
+- `ui/` Streamlit pages, styling and measurement studio
+- `tests/` automated regression and synthetic image helpers
+- `scripts/` sample generation, benchmarking and release archive builder
+- `data/inspection_desk.db` current database snapshot
+- `data/reports/` existing sample PDF reports
+- `data/samples/` supplied synthetic PNG test scenes
+- `data/output/_spec_extract.txt` retained extracted sizing requirement text
+- Empty calibration/output/sample placeholders where present
 
-- Optional Frigate adapter and deployment examples
-- Private-network RTSP/HTTP frame capture and controlled snapshot preview
-- Category-aware specification dimensions, reference-shape comparison, formula-only cuboid volume calculator, date-filtered analytics and accuracy validation
-- Day 3 report, 14-section source coverage, limitations and test evidence
+## Excluded machine-specific and generated files
 
-## Included project data and configuration
+- `.git/` repository internals (the archive is a portable project copy)
+- `.venv/`, other virtual environments and installed packages
+- Python bytecode, `__pycache__/`, pytest and other tool caches
+- Local `.env`, Streamlit secrets and generated log files
+- Existing ZIP archives, including the new archive itself
 
-- Operational SQLite database, current extracted source requirements text at `data/output/_spec_extract.txt`, app log, existing PDF reports, sample images, Frigate config example, `.env.example`, Streamlit theme, Python requirements, and tests.
-
-The original `Sizing app.pdf` was not present when this archive was assembled; its extracted text is included. `.git`, `.venv`, Python/test caches, local `.env` secrets, and ZIP files are excluded. Install dependencies with `python -m pip install -r requirements.txt`.
+The archive builder follows these exclusions and writes all paths under `Sizing app/`. The original `Sizing app.pdf` was unavailable in the workspace; its extracted text is retained in `data/output/_spec_extract.txt`.

@@ -16,9 +16,10 @@ from database.models import SpecificationDimension
 
 
 COMPLIANCE_SCORE_DEFINITION = (
-    "Compliance Score (%) is the arithmetic ratio of passing required dimensions "
-    "to required dimensions with available measurements: (passed_required_count / evaluated_required_count) * 100. "
-    "It is a strict engineering tolerance metric, not an AI confidence or statistical probability."
+    "Compliance Score (%) = (number of PASS required dimensions / total number of required dimensions) * 100. "
+    "Required dimensions marked UNAVAILABLE remain in the denominator and contribute zero; optional dimensions are excluded. "
+    "If there are no required dimensions, the score is 0. "
+    "This is a strict engineering tolerance metric, not an AI confidence or statistical probability."
 )
 
 AREA_UNITS = {"cm2", "cm\u00b2", "cm\ufffd"}
@@ -160,8 +161,8 @@ def evaluate_dimension(
         raise ValueError("Target must be a positive finite number.")
     if not math.isfinite(lower_tol) or not math.isfinite(upper_tol) or lower_tol < 0 or upper_tol < 0:
         raise ValueError("Tolerances must be finite and non-negative.")
-    lower_limit = round(target - lower_tol, 4)
-    upper_limit = round(target + upper_tol, 4)
+    lower_limit = target - lower_tol
+    upper_limit = target + upper_tol
     canonical_unit = unit_for_dimension(dimension_name, unit)
 
     if not calibrated or actual_cm is None or not math.isfinite(float(actual_cm)):
@@ -188,26 +189,29 @@ def evaluate_dimension(
             unit=canonical_unit,
         )
 
-    actual = round(float(actual_cm), 4)
-    signed_deviation = round(actual - target, 4)
-    absolute_deviation = round(abs(signed_deviation), 4)
+    # Keep decision inputs at full precision. Display layers may format these
+    # values, but display rounding must not move an out-of-tolerance value
+    # across an inclusive limit.
+    actual = float(actual_cm)
+    signed_deviation = actual - target
+    absolute_deviation = abs(signed_deviation)
 
-    # Precision tolerance comparison
-    # Tolerances are inclusive: lower_limit <= actual <= upper_limit
-    epsilon = 1e-7
-    if (lower_limit - epsilon) <= actual <= (upper_limit + epsilon):
+    # Tolerances are inclusive: lower_limit <= actual <= upper_limit.
+    if lower_limit <= actual <= upper_limit:
         status = "PASS"
         quality_notes = f"Within tolerance ({lower_limit:.2f} to {upper_limit:.2f} {canonical_unit})"
     else:
         status = "FAIL"
         if actual < lower_limit:
+            below_by = lower_limit - actual
             quality_notes = (
-                f"Below lower tolerance by {abs(signed_deviation):.2f} {canonical_unit} "
+                f"Below lower tolerance by {below_by:.2f} {canonical_unit} "
                 f"(min {lower_limit:.2f} {canonical_unit})"
             )
         else:
+            above_by = actual - upper_limit
             quality_notes = (
-                f"Exceeds upper tolerance by {signed_deviation:.2f} {canonical_unit} "
+                f"Exceeds upper tolerance by {above_by:.2f} {canonical_unit} "
                 f"(max {upper_limit:.2f} {canonical_unit})"
             )
 

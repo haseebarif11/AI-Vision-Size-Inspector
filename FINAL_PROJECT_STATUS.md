@@ -2,7 +2,7 @@
 
 ## Delivery
 
-The existing Day 1/Day 2 app remains in place and now includes optional Frigate capture, private-network RTSP/HTTP snapshots, 2-second snapshot preview, registered 2D shape comparison, accuracy sample entry, category-aware standards, formula-only cuboid volume and database-backed production analytics. The **Days 1–3 Complete** archive contains all current eligible project files under a `Sizing app/` folder, including the operational SQLite database and historical PDF reports. Its manifest is `PROJECT_FILES_MANIFEST.md`. The source PDF itself is no longer present in the workspace at packaging time; its extracted requirements text is included.
+The existing Day 1/Day 2 app remains in place and now includes optional Frigate capture, private-network RTSP/HTTP snapshots, 2-second snapshot preview, registered 2D shape comparison, accuracy sample entry, category-aware standards, formula-only cuboid volume and database-backed production analytics. The **AI Vision Size Inspector - Complete Project.zip** contains the portable Days 1–3 project, including the operational SQLite database and existing PDF reports. Its manifest is `PROJECT_FILES_MANIFEST.md`; a consolidated overview and verification evidence are in `COMPLETE_PROJECT_REPORT.md`. The source PDF itself is not present in the workspace; its extracted requirements text is included.
 
 ## Verified
 

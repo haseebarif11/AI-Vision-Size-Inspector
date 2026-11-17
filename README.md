@@ -12,11 +12,7 @@ The concept document describes height, volume, and depth cameras. This build doe
 
 ## Setup
 
-```powershell
-cd "C:\Users\dawoo\OneDrive\Desktop\HASEEB INTERN\Sizing app"
-python -m pip install -r requirements.txt
-copy .env.example .env
-```
+Follow [INSTALLATION_WINDOWS.md](INSTALLATION_WINDOWS.md) for a clean Windows install and run steps.
 
 ## Run
 
@@ -40,7 +36,7 @@ Synthetic tests compare rectangles, circles, a warped plane, persistence, tolera
 
 Day 3 checks and evidence are in `TEST_RESULTS.md`, `DAY3_REQUIREMENT_COVERAGE.md`, and `FINAL_PROJECT_STATUS.md`. Physical accuracy sample records are empty until an operator enters real ruler/tape ground truth. Frigate and physical cameras were not live-tested in this environment.
 
-`AI Vision Size Inspector - Days 1-3 Complete.zip` is the complete current project archive. Its contents are summarized in `PROJECT_FILES_MANIFEST.md`.
+`AI Vision Size Inspector - Complete Project.zip` is the complete portable archive for Days 1–3. Its contents are listed in `PROJECT_FILES_MANIFEST.md`; the whole project status and test evidence are in `COMPLETE_PROJECT_REPORT.md`.
 
 ## Demonstration steps
 
