@@ -239,7 +239,9 @@ class StationCalibrationProfile(Base):
     plane_height_cm = Column(Float, nullable=False)
     calibration_data_json = Column(Text, nullable=False)
     validation_status = Column(String(32), nullable=False)
+    profile_status = Column(String(32), nullable=False, default="VALID")
     validation_notes = Column(Text, nullable=True)
+    physical_verification_status = Column(String(32), nullable=False, default="NOT_PHYSICALLY_VERIFIED")
     operator_notes = Column(Text, nullable=True)
     active = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -250,7 +252,7 @@ class StationCalibrationProfile(Base):
 
 
 class CalibrationVerificationEvent(Base):
-    """Append-only operator verification event for a station profile."""
+    """Append-only geometric, operator acknowledgment, or physical reference event."""
 
     __tablename__ = "calibration_verification_events"
 
@@ -259,6 +261,13 @@ class CalibrationVerificationEvent(Base):
     result = Column(String(32), nullable=False)
     details = Column(Text, nullable=True)
     verified_by = Column(String(128), nullable=True)
+    verification_type = Column(String(32), nullable=False, default="OPERATOR_ACKNOWLEDGMENT")
+    reference_width_cm = Column(Float, nullable=True)
+    reference_height_cm = Column(Float, nullable=True)
+    measured_width_cm = Column(Float, nullable=True)
+    measured_height_cm = Column(Float, nullable=True)
+    max_error_cm = Column(Float, nullable=True)
+    threshold_cm = Column(Float, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     profile = relationship("StationCalibrationProfile")

@@ -743,9 +743,10 @@ class InspectionRepository:
                 raise RepositoryError("Inspection calibration reference must identify a saved, validated profile.", "invalid_calibration_reference")
         if station_calibration_profile_id is not None:
             station_profile = self.session.get(StationCalibrationProfile, station_calibration_profile_id)
-            if (station_profile is None or station_profile.validation_status != "VALID" or not station_profile.active
+            if (station_profile is None or station_profile.validation_status != "VALID"
+                    or station_profile.profile_status not in {"VALID", "VERIFIED"} or not station_profile.active
                     or station_profile.station_id != station_id):
-                raise RepositoryError("Inspection station calibration reference is missing, inactive, or belongs to another station.", "invalid_station_calibration")
+                raise RepositoryError("Inspection station calibration reference is missing, unverified, inactive, or belongs to another station.", "invalid_station_calibration")
         if any(m.get("actual_cm") is None and str(m.get("status", "")).upper() in {"PASS", "FAIL"} for m in measurements):
             raise RepositoryError("A missing measurement cannot be marked PASS or FAIL.", "invalid_measurement_status")
 
@@ -1193,7 +1194,7 @@ class StationRepository:
         status = str(validation_status).upper()
         if status not in {"VALID", "INVALID", "UNVERIFIED"}:
             raise RepositoryError("Unsupported calibration validation status.", "invalid_calibration_status")
-        if status == "VALID":
+        if status in {"VALID", "UNVERIFIED"}:
             if not str(source_identifier or "").strip():
                 raise RepositoryError("A reusable profile requires a capture source identifier.", "missing_source_identifier")
             try:
@@ -1209,6 +1210,12 @@ class StationRepository:
                        + values[0][2] * (values[1][0] * values[2][1] - values[1][1] * values[2][0]))
                 scale = float(payload["pixels_per_cm"])
                 output_size = payload["output_size"]
+                payload_size = (int(payload["image_width"]), int(payload["image_height"]))
+                if payload_size != (int(frame_width), int(frame_height)):
+                    raise ValueError
+                payload_source = payload.get("source") or payload.get("camera_id")
+                if payload_source and payload_source != source_identifier:
+                    raise ValueError
                 if not math.isfinite(scale) or scale <= 0 or len(output_size) != 2 or min(output_size) < 2 or abs(det) < 1e-12:
                     raise ValueError
             except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
@@ -1216,7 +1223,7 @@ class StationRepository:
         latest_version = (self.session.query(func.max(StationCalibrationProfile.version))
                           .filter(StationCalibrationProfile.station_id == station_id).scalar() or 0)
         version = int(latest_version) + 1
-        if status == "VALID":
+        if status in {"VALID", "UNVERIFIED"}:
             (self.session.query(StationCalibrationProfile)
              .filter(StationCalibrationProfile.station_id == station_id)
              .update({StationCalibrationProfile.active: False}, synchronize_session="fetch"))
@@ -1225,8 +1232,10 @@ class StationRepository:
             source_identifier=source_identifier, frame_width=frame_width,
             frame_height=frame_height, plane_width_cm=plane_width_cm,
             plane_height_cm=plane_height_cm, calibration_data_json=json.dumps(calibration_data),
-            validation_status=status, validation_notes=validation_notes,
-            operator_notes=operator_notes, active=status == "VALID",
+            validation_status="VALID" if status == "UNVERIFIED" else status,
+            profile_status="UNVERIFIED" if status == "UNVERIFIED" else status,
+            validation_notes=validation_notes,
+            operator_notes=operator_notes, active=status in {"VALID", "UNVERIFIED"},
         )
         self.session.add(profile)
         self.session.flush()
@@ -1234,7 +1243,10 @@ class StationRepository:
 
     def active_calibration(self, station_id: int, frame_size: tuple[int, int] | None = None) -> StationCalibrationProfile | None:
         row = (self.session.query(StationCalibrationProfile)
-               .filter_by(station_id=station_id, active=True, validation_status="VALID")
+            .filter(StationCalibrationProfile.station_id == station_id,
+                    StationCalibrationProfile.active.is_(True),
+                    StationCalibrationProfile.validation_status == "VALID",
+                    StationCalibrationProfile.profile_status.in_(("VALID", "VERIFIED")))
                .order_by(desc(StationCalibrationProfile.version)).first())
         if row is None or (frame_size and frame_size != (row.frame_width, row.frame_height)):
             return None
@@ -1260,7 +1272,12 @@ class StationRepository:
             return None
         return row
 
-    def record_verification(self, profile_id: int, result: str, details: str, verified_by: str = "") -> CalibrationVerificationEvent:
+    def record_verification(self, profile_id: int, result: str, details: str, verified_by: str = "",
+                            *, reference_width_cm: float | None = None,
+                            reference_height_cm: float | None = None,
+                            measured_width_cm: float | None = None,
+                            measured_height_cm: float | None = None,
+                            threshold_cm: float | None = None) -> CalibrationVerificationEvent:
         status = str(result).upper()
         if status not in {"PASS", "FAIL"}:
             raise RepositoryError("Calibration verification result must be PASS or FAIL.", "invalid_verification_result")
@@ -1269,9 +1286,41 @@ class StationRepository:
         profile = self.session.get(StationCalibrationProfile, profile_id)
         if profile is None:
             raise RepositoryError("Calibration profile was not found.", "missing_calibration_profile")
+        physical_values = (reference_width_cm, reference_height_cm, measured_width_cm, measured_height_cm)
+        physical_check = all(value is not None for value in physical_values)
+        if any(value is not None for value in physical_values) and not physical_check:
+            raise RepositoryError("Physical verification requires both reference and measured width and height.", "incomplete_physical_verification")
+        error = None
+        verification_type = "OPERATOR_ACKNOWLEDGMENT"
+        if physical_check:
+            numbers = [float(value) for value in physical_values]
+            threshold = float(threshold_cm) if threshold_cm is not None else 0.2
+            if not all(math.isfinite(value) and value > 0 for value in numbers) or not math.isfinite(threshold) or threshold <= 0:
+                raise RepositoryError("Physical reference dimensions and acceptance threshold must be positive finite values.", "invalid_physical_verification")
+            error = max(abs(numbers[0] - numbers[2]), abs(numbers[1] - numbers[3]))
+            status = "PASS" if error <= threshold else "FAIL"
+            verification_type = "PHYSICAL_REFERENCE"
+        else:
+            threshold = None
+            if status == "PASS":
+                verification_type = "OPERATOR_ACKNOWLEDGMENT"
+        if verification_type == "OPERATOR_ACKNOWLEDGMENT" and status == "PASS":
+            # An acknowledgment is recorded, but it cannot assert physical accuracy.
+            profile.physical_verification_status = "NOT_PHYSICALLY_VERIFIED"
+        elif verification_type == "PHYSICAL_REFERENCE":
+            profile.physical_verification_status = status
+        profile.profile_status = ("VERIFIED" if verification_type == "PHYSICAL_REFERENCE" and status == "PASS"
+                                  else ("INVALID" if status == "FAIL" else profile.profile_status))
+        profile.active = bool(profile.validation_status == "VALID" and profile.profile_status in {"VALID", "VERIFIED"})
         event = CalibrationVerificationEvent(profile_id=profile_id, result=status,
                                              details=details.strip() or None,
-                                             verified_by=verified_by.strip() or None)
+                                             verified_by=verified_by.strip() or None,
+                                             verification_type=verification_type,
+                                             reference_width_cm=reference_width_cm,
+                                             reference_height_cm=reference_height_cm,
+                                             measured_width_cm=measured_width_cm,
+                                             measured_height_cm=measured_height_cm,
+                                             max_error_cm=error, threshold_cm=threshold)
         self.session.add(event)
         if status == "FAIL":
             profile.active = False

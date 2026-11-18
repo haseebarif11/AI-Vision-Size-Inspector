@@ -113,7 +113,7 @@ def render_station_setup() -> None:
         operator_notes = st.text_input("Calibration / reference details", placeholder="Known plate or grid ID; setup notes")
         if not station.source_identifier:
             st.warning("Add the exact capture source identifier to the station registration before activating a reusable profile.")
-        if st.button("Validate and activate profile", type="primary", disabled=len(points) != 4 or not station.source_identifier):
+        if st.button("Validate calibration profile", type="primary", disabled=len(points) != 4 or not station.source_identifier):
             profile = calibrate_fixed_table(points, width_cm, height_cm,
                 camera_id=str(station.camera_id or station.station_code),
                 source=station.source_identifier or station.station_code,
@@ -130,32 +130,50 @@ def render_station_setup() -> None:
                 }
                 saved = station_repo.save_calibration(station.id, station.camera_id,
                     station.source_identifier or station.station_code, frame.shape[1], frame.shape[0],
-                    width_cm, height_cm, payload, "VALID", "Four-point homography passed geometric validation.", operator_notes)
+                    width_cm, height_cm, payload, "UNVERIFIED", "Four-point homography passed software geometric validation; independent physical accuracy verification is pending.", operator_notes)
                 session.commit()
-                st.success(f"Calibration profile v{saved.version} validated and activated. It applies only to this station's fixed camera pose and plane.")
+                st.warning(f"Profile v{saved.version} passed software geometry validation and is NOT PHYSICALLY VERIFIED. Record an independent measured-reference PASS below to enable automatic reuse. It applies only to this fixed camera pose and plane.")
         profiles = (session.query(StationCalibrationProfile).filter_by(station_id=station.id)
                     .order_by(StationCalibrationProfile.version.desc()).all())
         if profiles:
             st.subheader("Calibration history")
             st.dataframe([{"Version": p.version, "Status": p.validation_status, "Active": p.active,
                            "Camera ID": p.camera_id, "Frame": f"{p.frame_width}×{p.frame_height}",
-                           "Plane (cm)": f"{p.plane_width_cm:g}×{p.plane_height_cm:g}", "Created": p.created_at}
+                           "Plane (cm)": f"{p.plane_width_cm:g}×{p.plane_height_cm:g}",
+                           "Software geometry": p.validation_status,
+                           "Operator/physical status": p.profile_status,
+                           "Physical verification": p.physical_verification_status,
+                           "Created": p.created_at}
                           for p in profiles], use_container_width=True, hide_index=True)
             latest = profiles[0]
             st.markdown(f"**Verify current profile v{latest.version}**")
-            st.caption("Compare a visible fixed reference to its verified dimensions. A failed verification disables this profile.")
+            st.caption("A PASS acknowledgment records only an operator check and does not establish physical accuracy. Enter independently verified reference dimensions below to perform a quantitative check. A failed check disables this profile.")
             with st.form(f"station_verify_{latest.id}"):
                 verified_by = st.text_input("Verified by *", key=f"verify_by_{latest.id}")
-                verify_result = st.selectbox("Verification result", ["PASS", "FAIL"], key=f"verify_result_{latest.id}")
+                verify_mode = st.selectbox("Verification evidence", ["Operator acknowledgment only", "Measured physical reference"], key=f"verify_mode_{latest.id}")
+                verify_result = "PASS" if verify_mode == "Operator acknowledgment only" else "FAIL"
                 verify_details = st.text_area("Reference ID and verification notes *", key=f"verify_details_{latest.id}")
-                if st.form_submit_button("Record verification"):
+                ref_width = ref_height = measured_width = measured_height = threshold = None
+                if verify_mode == "Measured physical reference":
+                    ref_width = st.number_input("Verified reference width (cm)", min_value=0.001, value=float(latest.plane_width_cm), key=f"ref_width_{latest.id}")
+                    ref_height = st.number_input("Verified reference height (cm)", min_value=0.001, value=float(latest.plane_height_cm), key=f"ref_height_{latest.id}")
+                    measured_width = st.number_input("Image-measured reference width (cm)", min_value=0.0, value=float(latest.plane_width_cm), key=f"measured_width_{latest.id}")
+                    measured_height = st.number_input("Image-measured reference height (cm)", min_value=0.0, value=float(latest.plane_height_cm), key=f"measured_height_{latest.id}")
+                    threshold = st.number_input("Maximum accepted absolute error (cm)", min_value=0.001, value=0.2, key=f"verify_threshold_{latest.id}")
+                if st.form_submit_button("Record verification", disabled=latest.profile_status not in {"VALID", "UNVERIFIED"}):
                     try:
-                        station_repo.record_verification(latest.id, verify_result, verify_details, verified_by)
+                        event = station_repo.record_verification(
+                            latest.id, verify_result, verify_details, verified_by,
+                            reference_width_cm=ref_width, reference_height_cm=ref_height,
+                            measured_width_cm=measured_width, measured_height_cm=measured_height,
+                            threshold_cm=threshold)
                         session.commit()
                         if verify_result == "FAIL":
                             st.error("Verification failed. The profile was deactivated; use pixel-only inspection until recalibrated.")
+                        elif event.verification_type == "OPERATOR_ACKNOWLEDGMENT":
+                            st.warning("Operator acknowledgment recorded. Physical status remains NOT PHYSICALLY VERIFIED.")
                         else:
-                            st.success("Verification event recorded. Profile remains active.")
+                            st.success(f"Physical reference check {event.result}; maximum absolute error {event.max_error_cm:.3f} cm (limit {event.threshold_cm:.3f} cm).")
                     except RepositoryError as exc:
                         st.error(exc.message)
 
@@ -1195,6 +1213,7 @@ def render_frigate_setup() -> None:
                 st.session_state.source_name = f"frigate:{camera_id}"
                 st.session_state.camera_id = camera_id
                 st.session_state.capture_source_type = frame.source_type
+                st.session_state.calibration_source_type = frame.source_type
                 st.session_state.capture_timestamp = frame.captured_at
                 st.success("Still frame loaded into the shared measurement pipeline. Frigate detection metadata is not used as physical size.")
                 st.image(frame.image_bgr, channels="BGR", caption=f"Frigate snapshot · {camera_id}")
@@ -1205,6 +1224,7 @@ def render_frigate_setup() -> None:
                 st.session_state.source_name = f"frigate:{camera_id}"
                 st.session_state.camera_id = camera_id
                 st.session_state.capture_source_type = frame.source_type
+                st.session_state.calibration_source_type = frame.source_type
                 st.session_state.capture_timestamp = frame.captured_at
                 st.success("Restream frame loaded into the shared measurement pipeline.")
                 st.image(frame.image_bgr, channels="BGR", caption=f"go2rtc restream · {camera_id}")

@@ -34,9 +34,9 @@ python scripts\generate_samples.py
 
 Synthetic tests compare rectangles, circles, a warped plane, persistence, tolerance decisions, exchange, reporting, and integrations. They do not establish real-world accuracy. Follow the physical verification steps in the Accuracy Validation page before trusting centimetre results. Current test evidence and its limits are in `TEST_RESULTS.md`.
 
-Physical accuracy records require real ruler/tape ground truth. Frigate and physical cameras have not been live-tested in this environment; see `FINAL_ACCEPTANCE_REPORT.md`.
+Physical accuracy records require real ruler/tape ground truth. Frigate and physical cameras have not been live-tested in this environment; see `FINAL_VERIFIED_ACCEPTANCE_REPORT.md`.
 
-`AI Vision Size Inspector - Complete Project.zip` is the portable project archive. The current acceptance verdict and evidence are in `FINAL_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`.
+`AI Vision Size Inspector - Complete Project.zip` is the portable project archive. The current acceptance verdict and evidence are in `FINAL_VERIFIED_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`.
 
 ## Demonstration steps
 
@@ -48,7 +48,7 @@ Physical accuracy records require real ruler/tape ground truth. Frigate and phys
 6. Open Analytics to filter stored records, or Accuracy Validation to enter actual tape/ruler ground truth. Keep synthetic captures separate from physical accuracy trials.
 7. Optionally configure Frigate using `FRIGATE_SETUP.md`; without it, the rest of the app works normally.
 
-Station calibration and current verification limitations are documented in `FINAL_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`. Physical accuracy remains unverified until trusted physical trials are recorded.
+Station calibration and current verification limitations are documented in `FINAL_VERIFIED_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`. Physical accuracy remains unverified until trusted physical trials are recorded.
 
 ### Fixed-station calibration notes
 
@@ -86,7 +86,7 @@ Automatic garment landmarks are used only when the silhouette supports them. Che
 | `data/references/` | Product-variant reference silhouettes uploaded by an operator |
 | `data/output/_spec_extract.txt` | Extracted text of the source sizing-app requirements |
 | `FRIGATE_SETUP.md` | Optional Frigate and go2rtc setup |
-| `FINAL_ACCEPTANCE_REPORT.md` | Consolidated requirement coverage, acceptance verdict, and known limitations |
+| `FINAL_VERIFIED_ACCEPTANCE_REPORT.md` | Consolidated requirement coverage, acceptance verdict, and known limitations |
 | `TEST_RESULTS.md` | Current and historical software test evidence |
 
 ## Day 2 should keep

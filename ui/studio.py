@@ -15,6 +15,16 @@ import streamlit as st
 from config.settings import PROJECT_ROOT
 from core.annotation import AnnotationOptions, annotate
 from core.calibration import aruco_available, calibrate_aruco, calibrate_fixed_table, calibrate_grid, calibrate_rectangle, calibrate_two_point
+from core.calibration_provenance import (
+    clear_station_provenance,
+    frame_identity,
+    mark_calibration_cleared,
+    mark_manual_override,
+    mark_station_profile_loaded,
+    manual_calibration_compatible,
+    station_frame_compatible,
+    station_profile_action,
+)
 from core.camera import capture_remote_stream_frame, capture_webcam_frame, read_video_frame, validate_remote_stream_url, video_properties
 from core.decision_engine import COMPLIANCE_SCORE_DEFINITION, evaluate_inspection, match_dimension_key
 from core.errors import VisionError
@@ -292,9 +302,10 @@ def _calibrate_tab() -> None:
                 if profile is not None:
                     _apply_profile(profile, save_fixed=False)
     if st.button("Clear active calibration"):
-        st.session_state.calibration = None
+        mark_calibration_cleared(st.session_state, _current_frame_identity(image))
         st.session_state.inspection = None
         st.session_state.working_bgr = None
+        st.session_state.processed_frame_identity = None
         st.success("Calibration cleared. The next process will stay in pixels.")
     _show_active_calibration()
 
@@ -303,42 +314,74 @@ def _load_station_profile(image) -> None:
     """Offer a persisted fixed-station calibration and validate it against the loaded frame."""
     from core.measurement_models import CalibrationProfile
     width, height = int(image.shape[1]), int(image.shape[0])
+    identity = _current_frame_identity(image)
     with get_db_session() as session:
         repo = StationRepository(session)
         stations = repo.list(active_only=True)
         if not stations:
-            if st.session_state.get("station_id") is not None:
+            action = station_profile_action(st.session_state, identity, -1, -1)
+            if action not in {"manual_override", "cleared"} and (
+                    st.session_state.get("station_calibration_profile_id") is not None
+                    or st.session_state.get("calibration") is not None):
                 st.session_state.calibration = None
-                st.session_state.station_id = None
-                st.session_state.station_calibration_profile_id = None
+                clear_station_provenance(st.session_state, preserve_manual=True)
                 st.session_state.inspection = None
                 st.session_state.working_bgr = None
+                st.session_state.processed_frame_identity = None
             st.info("No registered station profile is available. Use Inspection Station Setup to create one; manual calibration remains available below.")
             return
         options = {f"{s.station_code} — {s.name}": s for s in stations}
         selected_label = st.selectbox("Inspection station", list(options), key="studio_station")
         station = options[selected_label]
         frame_source_id = st.session_state.get("camera_id")
-        if not station.source_identifier or frame_source_id != station.source_identifier:
+        frame_source_type = st.session_state.get("calibration_source_type") or st.session_state.get("capture_source_type")
+        current_calibration = st.session_state.get("calibration")
+        if (st.session_state.get("manual_calibration_frame") == identity
+                and not manual_calibration_compatible(current_calibration, (width, height), frame_source_type)):
             st.session_state.calibration = None
-            st.session_state.station_id = station.id
-            st.session_state.station_calibration_profile_id = None
+            st.session_state.manual_calibration_frame = None
+            clear_station_provenance(st.session_state)
             st.session_state.inspection = None
             st.session_state.working_bgr = None
+            st.session_state.processed_frame_identity = None
+            st.error("CALIBRATION REQUIRED — the manual calibration is incompatible with this frame geometry/source. Recalibrate this image.")
+            return
+        candidate_profile = repo.active_calibration(station.id)
+        expected_size = ((candidate_profile.frame_width, candidate_profile.frame_height)
+                         if candidate_profile is not None else (width, height))
+        if not station_frame_compatible(station.source_identifier, frame_source_id,
+                                        expected_size, (width, height),
+                                        source_type=frame_source_type):
+            action = station_profile_action(st.session_state, identity, station.id, -1)
+            if action not in {"manual_override", "cleared"}:
+                st.session_state.calibration = None
+                clear_station_provenance(st.session_state, preserve_manual=True)
+                st.session_state.inspection = None
+                st.session_state.working_bgr = None
+                st.session_state.processed_frame_identity = None
             st.error(
-                "CALIBRATION REQUIRED — captured frame source does not match this station's configured source identifier. "
+                "CALIBRATION REQUIRED — captured source type, source ID, or frame geometry is not compatible with this station profile. "
                 f"Expected {station.source_identifier or '(not configured)'!r}; received {frame_source_id or '(unknown)'!r}. "
                 "Use the assigned camera/source or continue with pixel-only inspection."
             )
             return
         profile = repo.active_calibration(station.id, (width, height))
         if profile is None:
-            st.session_state.calibration = None
-            st.session_state.station_id = station.id
-            st.session_state.station_calibration_profile_id = None
-            st.session_state.inspection = None
-            st.session_state.working_bgr = None
-            st.error("CALIBRATION REQUIRED — no valid active profile matches this station and frame resolution. Pixel-only inspection remains available.")
+            action = station_profile_action(st.session_state, identity, station.id, -1)
+            if action not in {"manual_override", "cleared"}:
+                st.session_state.calibration = None
+                clear_station_provenance(st.session_state)
+                st.session_state.inspection = None
+                st.session_state.working_bgr = None
+                st.session_state.processed_frame_identity = None
+                st.error("CALIBRATION REQUIRED — no valid active profile matches this station and frame resolution. Pixel-only inspection remains available.")
+            return
+        action = station_profile_action(st.session_state, identity, station.id, profile.id)
+        if action in {"manual_override", "cleared"}:
+            st.caption("Station profile is not applied to this frame: an explicit per-image calibration override or clear is active.")
+            return
+        if action == "reuse":
+            st.caption(f"Active fixed profile v{profile.version} reused · station {station.station_code} · frame {width}×{height}.")
             return
         try:
             payload = json.loads(profile.calibration_data_json)
@@ -366,16 +409,22 @@ def _load_station_profile(image) -> None:
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             st.session_state.calibration = None
-            st.session_state.station_id = station.id
-            st.session_state.station_calibration_profile_id = None
+            clear_station_provenance(st.session_state, preserve_manual=True)
             st.session_state.inspection = None
             st.session_state.working_bgr = None
+            st.session_state.processed_frame_identity = None
             st.error(f"CALIBRATION REQUIRED — saved profile failed integrity validation ({exc}). Pixel-only inspection remains available.")
             return
         st.caption(f"Active fixed profile v{profile.version} · VALID · camera {profile.camera_id or 'unassigned'} · matching frame {width}×{height}. Movement is not detectable from resolution alone.")
-        st.session_state.calibration = calibration
-        st.session_state.station_id = station.id
-        st.session_state.station_calibration_profile_id = profile.id
+        mark_station_profile_loaded(st.session_state, identity, station.id, profile.id,
+                                    calibration, profile.source_identifier or "")
+
+
+def _current_frame_identity(image):
+    return frame_identity(
+        st.session_state.get("source_name"), st.session_state.get("camera_id"),
+        st.session_state.get("capture_timestamp"), int(image.shape[1]), int(image.shape[0]),
+    )
 
 
 def _segment_tab() -> None:
@@ -674,6 +723,13 @@ def _quality_inspection_tab() -> None:
         if bundle is None:
             st.info("Process the captured frame on the Segment tab, then return here.")
             return
+        active_frame = _current_frame_identity(image)
+        processed_frame = st.session_state.get("processed_frame_identity")
+        if processed_frame != active_frame:
+            st.session_state.inspection = None
+            st.session_state.working_bgr = None
+            st.error("The processed measurements belong to a different image or calibration frame. Reprocess the current image before saving.")
+            return
         if not bundle.segmentation.measurement_allowed:
             st.error(f"Segmentation was not accepted: {bundle.segmentation.message}. Correct the image/segmentation before recording a production inspection.")
             return
@@ -692,8 +748,8 @@ def _quality_inspection_tab() -> None:
                     operator_name=operator,
                     source_name=st.session_state.get("source_name") or "frame",
                     camera_id=st.session_state.get("camera_id"),
-                    station_id=st.session_state.get("station_id"),
-                    station_calibration_profile_id=st.session_state.get("station_calibration_profile_id"),
+                    station_id=(st.session_state.get("station_id") if st.session_state.get("calibration") is calibration else None),
+                    station_calibration_profile_id=(st.session_state.get("station_calibration_profile_id") if st.session_state.get("calibration") is calibration else None),
                     batch_number=batch or None,
                     production_order=production_order or None,
                     work_order=work_order or None,
@@ -739,6 +795,7 @@ def _process(calibration) -> None:
     working, bundle = processed
     st.session_state.working_bgr = working
     st.session_state.inspection = bundle
+    st.session_state.processed_frame_identity = _current_frame_identity(image)
     st.session_state.manual_measurements = {}
     st.session_state.distance_measurement = None
     st.success("Frame processed. Review the outline before reading any size.")
@@ -752,11 +809,19 @@ def _apply_profile(profile, *, save_fixed: bool) -> None:
             st.error(message)
     if not profile.valid:
         st.session_state.calibration = None
+        clear_station_provenance(st.session_state)
+        image = st.session_state.get("captured_bgr")
+        if image is not None:
+            mark_calibration_cleared(st.session_state, _current_frame_identity(image))
         banner("bad", "Calibration rejected. Centimetre measurement stays disabled.")
         return
     st.session_state.calibration = profile
+    image = st.session_state.get("captured_bgr")
+    if image is not None:
+        mark_manual_override(st.session_state, _current_frame_identity(image))
     st.session_state.inspection = None
     st.session_state.working_bgr = None
+    st.session_state.processed_frame_identity = None
     banner("ok", f"Calibration accepted · {profile.method} · {profile.pixels_per_cm:.3f} px/cm · {profile.timestamp}")
     if save_fixed:
         path = PROJECT_ROOT / st.session_state.settings.calibration_dir / "fixed_table.json"
@@ -778,10 +843,21 @@ def _show_active_calibration() -> None:
 
 def _store_frame(image, source_name: str, camera_id: str) -> None:
     calibration = st.session_state.get("calibration")
-    if calibration is not None and calibration.image_width and calibration.image_height:
-        if image.shape[1] != calibration.image_width or image.shape[0] != calibration.image_height:
-            st.session_state.calibration = None
-            st.warning("The previous calibration was cleared because this frame has a different resolution.")
+    profile_id = st.session_state.get("station_calibration_profile_id")
+    station_profile_compatible = (
+        profile_id is not None
+        and st.session_state.get("station_profile_source_id") == camera_id
+        and st.session_state.get("station_profile_resolution") == (int(image.shape[1]), int(image.shape[0]))
+    )
+    if not station_profile_compatible:
+        if calibration is not None:
+            st.warning("The previous per-image calibration was cleared. Calibrate this frame or load a compatible station profile.")
+        st.session_state.calibration = None
+        clear_station_provenance(st.session_state)
+        st.session_state.station_profile_cleared_frame = None
+        st.session_state.manual_calibration_frame = None
+    else:
+        st.session_state.station_profile_frame = None
     st.session_state.captured_bgr = image
     st.session_state.source_name = source_name
     st.session_state.camera_id = camera_id
@@ -790,6 +866,7 @@ def _store_frame(image, source_name: str, camera_id: str) -> None:
     for click_key in ("two_point_last_click", "rectangle_last_click", "station_calibration_corners_last_click"):
         st.session_state[click_key] = None
     st.session_state.capture_timestamp = datetime.now(timezone.utc).timestamp()
+    st.session_state.calibration_source_type = None
     if source_name.startswith("sample") or "synthetic" in source_name:
         st.session_state.capture_source_type = "synthetic"
     elif source_name.startswith("webcam") or "local-camera" in source_name:
@@ -802,8 +879,12 @@ def _store_frame(image, source_name: str, camera_id: str) -> None:
         st.session_state.capture_source_type = "image_upload"
     elif source_name == st.session_state.settings.camera_name:
         st.session_state.capture_source_type = "browser_camera"
+    else:
+        st.session_state.capture_source_type = "unknown"
+    st.session_state.calibration_source_type = st.session_state.capture_source_type
     st.session_state.inspection = None
     st.session_state.working_bgr = None
+    st.session_state.processed_frame_identity = None
     st.session_state.manual_measurements = {}
     st.session_state.distance_measurement = None
 

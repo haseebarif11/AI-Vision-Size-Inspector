@@ -8,6 +8,14 @@ import numpy as np
 import pytest
 
 from core.calibration import calibrate_fixed_table, calibrate_grid, rectify
+from core.calibration_provenance import (
+    mark_calibration_cleared,
+    mark_manual_override,
+    mark_station_profile_loaded,
+    station_profile_action,
+    station_frame_compatible,
+    manual_calibration_compatible,
+)
 from core.reporting import generate_inspection_pdf
 from database.engine import build_engine, get_session_factory, init_db
 from database.repositories import (
@@ -15,6 +23,47 @@ from database.repositories import (
     ProductVariantRepository, RepositoryError, SpecificationRepository,
     StationRepository,
 )
+
+
+def test_calibration_provenance_switch_override_clear_and_reload():
+    identity = ("webcam", "overhead:0", "capture-1", 640, 480)
+    new_identity = ("webcam", "overhead:0", "capture-2", 640, 480)
+    station_profile = calibrate_fixed_table(
+        [(0, 0), (200, 0), (200, 100), (0, 100)], 20, 10,
+        image_size=(640, 480), camera_id="overhead:0",
+    )
+    manual_profile = calibrate_fixed_table(
+        [(10, 10), (310, 10), (310, 160), (10, 160)], 30, 15,
+        image_size=(640, 480), camera_id="overhead:0",
+    )
+    assert station_profile.valid and manual_profile.valid
+    assert manual_calibration_compatible(manual_profile, (640, 480), "image_upload")
+    assert not manual_calibration_compatible(manual_profile, (480, 640), "image_upload")
+    state = {"calibration": None}
+    assert station_profile_action(state, identity, 1, 11) == "load"
+    mark_station_profile_loaded(state, identity, 1, 11, station_profile, "overhead:0")
+    assert station_profile_action(state, identity, 1, 11) == "reuse"
+    assert station_profile_action(state, identity, 2, 22) == "load"  # switch station
+
+    state["calibration"] = manual_profile
+    mark_manual_override(state, identity)
+    assert state["station_id"] is None and state["station_calibration_profile_id"] is None
+    assert station_profile_action(state, identity, 1, 11) == "manual_override"
+    assert station_profile_action(state, new_identity, 1, 11) == "load"  # new image must reload/recalibrate
+
+    mark_calibration_cleared(state, identity)
+    assert station_profile_action(state, identity, 1, 11) == "cleared"
+    assert station_profile_action(state, new_identity, 1, 11) == "load"  # clear is frame-scoped
+
+
+def test_station_source_resolution_crop_rotation_and_upload_compatibility():
+    assert station_frame_compatible("camera:0", "camera:0", (640, 480), (640, 480), source_type="local_webcam")
+    assert not station_frame_compatible("camera:0", "phone:upload", (640, 480), (640, 480), source_type="image_upload")
+    assert not station_frame_compatible("camera:0", "camera:1", (640, 480), (640, 480), source_type="local_webcam")
+    assert not station_frame_compatible("camera:0", "camera:0", (640, 480), (480, 640), source_type="local_webcam")
+    assert not station_frame_compatible("camera:0", "camera:0", (640, 480), (600, 440), source_type="local_webcam")
+    assert not station_frame_compatible("camera:0", "camera:0", (640, 480), (640, 480), source_type="video_frame")
+    assert not station_frame_compatible("camera:0", "camera:0", (640, 480), (640, 480), source_type="unknown")
 
 
 @pytest.fixture
@@ -30,10 +79,10 @@ def station_db(tmp_path):
         engine.dispose()
 
 
-def _calibration_payload():
+def _calibration_payload(source="camera"):
     profile = calibrate_fixed_table(
         [(10, 10), (210, 10), (210, 110), (10, 110)], 20, 10,
-        camera_id="overhead-1", source="overhead-1", image_size=(240, 140),
+        camera_id=source, source=source, image_size=(240, 140),
     )
     assert profile.valid
     return profile.to_dict()
@@ -44,7 +93,7 @@ def test_station_calibration_persists_and_reloads_after_new_session(station_db):
     repo = StationRepository(session)
     station = repo.create_or_update("QC-01", "Overhead table", source_identifier="overhead-1")
     row = repo.save_calibration(station.id, None, "overhead-1", 240, 140, 20, 10,
-                                _calibration_payload(), "VALID")
+                                _calibration_payload("overhead-1"), "VALID")
     session.commit()
     profile_id = row.id
     session.close()
@@ -57,6 +106,10 @@ def test_station_calibration_persists_and_reloads_after_new_session(station_db):
         loaded = repo.active_calibration(rows[0].id, (240, 140))
         assert loaded is not None and loaded.id == profile_id
         assert json.loads(loaded.calibration_data_json)["method"] == "fixed_table"
+        repo.record_verification(loaded.id, "PASS", "Operator acknowledgment only", "QA")
+        assert loaded.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
+        # An operator acknowledgment keeps the geometry profile reusable but
+        # does not change its explicit physical-verification status.
     finally:
         reopened.close()
 
@@ -130,7 +183,74 @@ def test_failed_station_verification_deactivates_profile(station_db):
     assert event.result == "FAIL"
     assert profile.active is False
     assert profile.validation_status == "INVALID"
+    assert profile.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
     assert repo.active_calibration(station.id, (240, 140)) is None
+    from database.models import CalibrationVerificationEvent
+    assert session.query(CalibrationVerificationEvent).filter_by(profile_id=profile.id).count() == 1
+
+
+def test_operator_acknowledgment_does_not_claim_physical_accuracy(station_db):
+    session, _ = station_db
+    repo = StationRepository(session)
+    station = repo.create_or_update("QC-ACK", "Table", source_identifier="camera")
+    profile = repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
+                                    _calibration_payload(), "VALID")
+    event = repo.record_verification(profile.id, "PASS", "Visual station check", "QA")
+    assert event.verification_type == "OPERATOR_ACKNOWLEDGMENT"
+    assert profile.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
+    assert profile.profile_status == "VALID"
+
+
+def test_physical_reference_verification_calculates_error_and_deactivates_on_failure(station_db):
+    session, _ = station_db
+    repo = StationRepository(session)
+    station = repo.create_or_update("QC-PHYS", "Table", source_identifier="camera")
+    profile = repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
+                                    _calibration_payload(), "VALID")
+    event = repo.record_verification(
+        profile.id, "PASS", "Verified plate P-12", "QA",
+        reference_width_cm=20, reference_height_cm=10,
+        measured_width_cm=20.1, measured_height_cm=10.4,
+        threshold_cm=0.2,
+    )
+    assert event.result == "FAIL"
+    assert event.verification_type == "PHYSICAL_REFERENCE"
+    assert event.max_error_cm == pytest.approx(0.4)
+    assert profile.active is False
+    assert profile.physical_verification_status == "FAIL"
+
+
+def test_operator_acknowledgment_cannot_activate_unverified_profile(station_db):
+    session, _ = station_db
+    repo = StationRepository(session)
+    station = repo.create_or_update("QC-UNV", "Table", source_identifier="camera")
+    profile = repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
+                                    _calibration_payload(), "UNVERIFIED")
+    assert profile.active is True and profile.validation_status == "VALID"
+    assert profile.profile_status == "UNVERIFIED"
+    loaded = repo.active_calibration(station.id, (240, 140))
+    assert loaded is None
+    repo.record_verification(profile.id, "PASS", "Operator acknowledgment only", "QA")
+    assert repo.active_calibration(station.id, (240, 140)) is None
+    assert profile.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
+
+
+def test_physical_reference_pass_activates_unverified_profile(station_db):
+    session, _ = station_db
+    repo = StationRepository(session)
+    station = repo.create_or_update("QC-PASS", "Table", source_identifier="camera")
+    profile = repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
+                                    _calibration_payload(), "UNVERIFIED")
+    event = repo.record_verification(
+        profile.id, "PASS", "Verified plate P-13", "QA",
+        reference_width_cm=20, reference_height_cm=10,
+        measured_width_cm=20.1, measured_height_cm=10.1,
+        threshold_cm=0.2,
+    )
+    assert event.result == "PASS" and event.max_error_cm == pytest.approx(0.1)
+    assert profile.physical_verification_status == "PASS"
+    assert profile.profile_status == "VERIFIED" and profile.active
+    assert repo.active_calibration(station.id, (240, 140)) is profile
 
 
 def test_inspection_retains_station_and_calibration_version(station_db, tmp_path):
