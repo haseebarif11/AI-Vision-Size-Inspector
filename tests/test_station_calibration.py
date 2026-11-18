@@ -1,7 +1,11 @@
 """Station calibration persistence and reuse safety on isolated SQLite databases."""
 from __future__ import annotations
 
+import base64
 import json
+import re
+import sqlite3
+import zlib
 
 import cv2
 import numpy as np
@@ -19,7 +23,7 @@ from core.calibration_provenance import (
 from core.reporting import generate_inspection_pdf
 from database.engine import build_engine, get_session_factory, init_db
 from database.repositories import (
-    AccuracyRepository, InspectionRepository, ProductRepository,
+    AccuracyRepository, CameraRepository, InspectionRepository, ProductRepository,
     ProductVariantRepository, RepositoryError, SpecificationRepository,
     StationRepository,
 )
@@ -66,6 +70,55 @@ def test_station_source_resolution_crop_rotation_and_upload_compatibility():
     assert not station_frame_compatible("camera:0", "camera:0", (640, 480), (640, 480), source_type="unknown")
 
 
+def test_legacy_profile_migration_preserves_inspection_and_defaults_unverified(tmp_path):
+    db_path = tmp_path / "legacy-station.db"
+    connection = sqlite3.connect(db_path)
+    connection.executescript("""
+        CREATE TABLE inspection_stations (
+            id INTEGER PRIMARY KEY, station_code VARCHAR(64) NOT NULL, name VARCHAR(128) NOT NULL,
+            camera_id INTEGER, source_identifier VARCHAR(256), notes TEXT,
+            active BOOLEAN NOT NULL, created_at DATETIME NOT NULL
+        );
+        CREATE TABLE station_calibration_profiles (
+            id INTEGER PRIMARY KEY, station_id INTEGER NOT NULL, version INTEGER NOT NULL,
+            camera_id INTEGER, source_identifier VARCHAR(256), frame_width INTEGER NOT NULL,
+            frame_height INTEGER NOT NULL, plane_width_cm FLOAT NOT NULL, plane_height_cm FLOAT NOT NULL,
+            calibration_data_json TEXT NOT NULL, validation_status VARCHAR(32) NOT NULL,
+            validation_notes TEXT, operator_notes TEXT, active BOOLEAN NOT NULL, created_at DATETIME NOT NULL
+        );
+        CREATE TABLE inspections (
+            id INTEGER PRIMARY KEY, inspection_number VARCHAR(64) NOT NULL,
+            station_id INTEGER, station_calibration_profile_id INTEGER
+        );
+        INSERT INTO inspection_stations VALUES (1, 'LEGACY', 'Legacy station', NULL, 'camera', NULL, 1, '2025-01-01');
+        INSERT INTO station_calibration_profiles VALUES
+            (4, 1, 3, NULL, 'camera', 240, 140, 20, 10, '{}', 'VALID', NULL, NULL, 1, '2025-01-01');
+        INSERT INTO inspections VALUES (9, 'INSP-LEGACY-9', 1, 4);
+    """)
+    connection.commit()
+    connection.close()
+
+    engine = build_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        init_db(engine)
+        session = get_session_factory(engine)()
+        try:
+            profile = StationRepository(session).latest_calibration(1)
+            assert profile is not None and profile.id == 4
+            assert profile.validation_status == "VALID" and profile.active
+            assert profile.profile_status == "UNVERIFIED"
+            assert profile.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
+            assert StationRepository(session).active_calibration(1) is None
+            legacy = session.connection().exec_driver_sql(
+                "SELECT inspection_number, station_id, station_calibration_profile_id FROM inspections WHERE id = 9"
+            ).one()
+            assert tuple(legacy) == ("INSP-LEGACY-9", 1, 4)
+        finally:
+            session.close()
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture
 def station_db(tmp_path):
     engine = build_engine(f"sqlite:///{(tmp_path / 'station-test.db').as_posix()}")
@@ -104,12 +157,22 @@ def test_station_calibration_persists_and_reloads_after_new_session(station_db):
         rows = repo.list()
         assert rows[0].station_code == "QC-01"
         loaded = repo.active_calibration(rows[0].id, (240, 140))
+        assert loaded is None
+        candidate = repo.latest_calibration(rows[0].id)
+        assert candidate is not None and candidate.validation_status == "VALID"
+        assert candidate.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
+        assert candidate.active and candidate.profile_status == "UNVERIFIED"
+        assert "independent physical reference" in repo.eligibility_reason(candidate)
+        repo.record_verification(
+            candidate.id, "PASS", "Reference plate R-1", "QA",
+            reference_width_cm=20, reference_height_cm=10,
+            measured_width_cm=20.05, measured_height_cm=10.05, threshold_cm=0.1,
+        )
+        reopened.commit()
+        loaded = repo.active_calibration(rows[0].id, (240, 140))
         assert loaded is not None and loaded.id == profile_id
         assert json.loads(loaded.calibration_data_json)["method"] == "fixed_table"
-        repo.record_verification(loaded.id, "PASS", "Operator acknowledgment only", "QA")
-        assert loaded.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
-        # An operator acknowledgment keeps the geometry profile reusable but
-        # does not change its explicit physical-verification status.
+        assert loaded.physical_verification_status == "PASS"
     finally:
         reopened.close()
 
@@ -120,6 +183,11 @@ def test_resolution_mismatch_and_corrupted_homography_are_rejected(station_db):
     station = repo.create_or_update("QC-02", "Table", source_identifier="camera")
     row = repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
                                 _calibration_payload(), "VALID")
+    session.commit()
+    repo.record_verification(
+        row.id, "PASS", "Reference plate", "QA",
+        reference_width_cm=20, reference_height_cm=10,
+        measured_width_cm=20, measured_height_cm=10, threshold_cm=0.1)
     session.commit()
     assert repo.active_calibration(station.id, (320, 240)) is None
     row.calibration_data_json = '{"homography": [1, 2]}'
@@ -167,7 +235,7 @@ def test_accuracy_trial_records_source_profile_and_repeat_consistency(station_db
     summary = repo.summary()
     assert summary["sample_count"] == 2
     samples = repo.list()
-    assert samples[0].signed_error_cm == pytest.approx(0.1)
+    assert sorted(sample.signed_error_cm for sample in samples) == pytest.approx([-0.1, 0.1])
     assert summary["mean_repeat_range_cm"] == pytest.approx(0.2)
     assert summary["repeated_group_count"] == 1
 
@@ -178,12 +246,15 @@ def test_failed_station_verification_deactivates_profile(station_db):
     station = repo.create_or_update("QC-06", "Table", source_identifier="camera")
     profile = repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
                                     _calibration_payload(), "VALID")
-    event = repo.record_verification(profile.id, "FAIL", "Independent plate width disagreed", "QA")
+    event = repo.record_verification(
+        profile.id, "PASS", "Independent plate width disagreed", "QA",
+        reference_width_cm=20, reference_height_cm=10,
+        measured_width_cm=20.5, measured_height_cm=10, threshold_cm=0.2)
     session.commit()
     assert event.result == "FAIL"
     assert profile.active is False
     assert profile.validation_status == "INVALID"
-    assert profile.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
+    assert profile.physical_verification_status == "FAIL"
     assert repo.active_calibration(station.id, (240, 140)) is None
     from database.models import CalibrationVerificationEvent
     assert session.query(CalibrationVerificationEvent).filter_by(profile_id=profile.id).count() == 1
@@ -198,7 +269,8 @@ def test_operator_acknowledgment_does_not_claim_physical_accuracy(station_db):
     event = repo.record_verification(profile.id, "PASS", "Visual station check", "QA")
     assert event.verification_type == "OPERATOR_ACKNOWLEDGMENT"
     assert profile.physical_verification_status == "NOT_PHYSICALLY_VERIFIED"
-    assert profile.profile_status == "VALID"
+    assert profile.profile_status == "UNVERIFIED"
+    assert repo.active_calibration(station.id, (240, 140)) is None
 
 
 def test_physical_reference_verification_calculates_error_and_deactivates_on_failure(station_db):
@@ -253,6 +325,30 @@ def test_physical_reference_pass_activates_unverified_profile(station_db):
     assert repo.active_calibration(station.id, (240, 140)) is profile
 
 
+def test_camera_or_source_change_blocks_previously_verified_profile(station_db):
+    session, _ = station_db
+    cameras = CameraRepository(session)
+    assigned = cameras.create("Overhead A", source_type="webcam")
+    other = cameras.create("Overhead B", source_type="webcam")
+    repo = StationRepository(session)
+    station = repo.create_or_update("QC-MISMATCH", "Table", assigned.id, "camera-a")
+    profile = repo.save_calibration(station.id, assigned.id, "camera-a", 240, 140, 20, 10,
+                                    _calibration_payload("camera-a"), "VALID")
+    repo.record_verification(
+        profile.id, "PASS", "Reference plate R-2", "QA",
+        reference_width_cm=20, reference_height_cm=10,
+        measured_width_cm=20, measured_height_cm=10, threshold_cm=0.1)
+    session.commit()
+    assert repo.active_calibration(station.id, (240, 140)) is profile
+    station.source_identifier = "camera-new-source"
+    session.commit()
+    assert repo.active_calibration(station.id, (240, 140)) is None
+    station.source_identifier = "camera-a"
+    station.camera_id = other.id
+    session.commit()
+    assert repo.active_calibration(station.id, (240, 140)) is None
+
+
 def test_inspection_retains_station_and_calibration_version(station_db, tmp_path):
     session, _ = station_db
     product = ProductRepository(session).create("CAL-1", "Calibration shirt", "garment")
@@ -265,6 +361,14 @@ def test_inspection_retains_station_and_calibration_version(station_db, tmp_path
     station = station_repo.create_or_update("QC-07", "Table", source_identifier="camera")
     profile = station_repo.save_calibration(station.id, None, "camera", 240, 140, 20, 10,
                                             _calibration_payload(), "VALID")
+    with pytest.raises(RepositoryError, match="unverified"):
+        InspectionRepository(session).create(
+            variant.id, spec.id, "INCOMPLETE", "QA operator", [],
+            station_id=station.id, station_calibration_profile_id=profile.id)
+    station_repo.record_verification(
+        profile.id, "PASS", "Reference plate R-3", "QA",
+        reference_width_cm=20, reference_height_cm=10,
+        measured_width_cm=20, measured_height_cm=10, threshold_cm=0.1)
     record = InspectionRepository(session).create(
         variant.id, spec.id, "INCOMPLETE", "QA operator", [],
         station_id=station.id, station_calibration_profile_id=profile.id,
@@ -272,8 +376,26 @@ def test_inspection_retains_station_and_calibration_version(station_db, tmp_path
     session.commit()
     assert record.station_id == station.id
     assert record.station_calibration_profile_id == profile.id
+    assert record.station_calibration_profile.physical_verification_status == "PASS"
+    assert record.station_calibration_profile.version == 1
     pdf_path = generate_inspection_pdf(record, tmp_path / "station-inspection.pdf")
-    assert pdf_path.read_bytes().startswith(b"%PDF")
+    pdf_bytes = pdf_path.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF")
+    page_streams = []
+    for stream in re.findall(rb"stream\r?\n(.*?)\r?\n?endstream", pdf_bytes, re.DOTALL):
+        try:
+            decoded = base64.a85decode(stream, adobe=True)
+            page_streams.append(zlib.decompress(decoded))
+        except (ValueError, zlib.error):
+            try:
+                page_streams.append(zlib.decompress(stream))
+            except zlib.error:
+                page_streams.append(stream)
+    rendered_text = b"\n".join(page_streams)
+    assert b"QC-07" in rendered_text
+    assert f"Profile #{profile.id} v{profile.version}".encode() in rendered_text
+    assert b"Source: camera" in rendered_text
+    assert b"Physical reference: PASS" in rendered_text
 
 
 def _synthetic_chessboard(inner_columns=8, inner_rows=6, square_px=40):

@@ -224,7 +224,12 @@ class InspectionStation(Base):
 
 
 class StationCalibrationProfile(Base):
-    """Immutable station calibration version; payload contains geometry and validation evidence."""
+    """Immutable profile with independent geometry and physical-eligibility states.
+
+    validation_status describes software geometry validation. physical_verification_status
+    records an independent known-reference check. active is an administrative lifecycle flag;
+    inspection eligibility requires all three states to agree.
+    """
 
     __tablename__ = "station_calibration_profiles"
 
@@ -239,7 +244,7 @@ class StationCalibrationProfile(Base):
     plane_height_cm = Column(Float, nullable=False)
     calibration_data_json = Column(Text, nullable=False)
     validation_status = Column(String(32), nullable=False)
-    profile_status = Column(String(32), nullable=False, default="VALID")
+    profile_status = Column(String(32), nullable=False, default="UNVERIFIED")
     validation_notes = Column(Text, nullable=True)
     physical_verification_status = Column(String(32), nullable=False, default="NOT_PHYSICALLY_VERIFIED")
     operator_notes = Column(Text, nullable=True)

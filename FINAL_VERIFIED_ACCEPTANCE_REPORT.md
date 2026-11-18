@@ -1,56 +1,56 @@
 # Final verified acceptance report
 
 **Date:** 2026-11-18  
-**Verdict: NOT ACCEPTED**
+**Verdict: SOFTWARE ACCEPTED / PHYSICAL ACCURACY UNVERIFIED**
 
-The calibration provenance and physical verification corrections described below were implemented and Python syntax compilation passed. Acceptance cannot be granted because the runtime dependencies could not be installed, so automated tests, Streamlit UI/AppTest, migration, and end-to-end inspection workflows were not executed. No physical accuracy evidence was available.
+The requested calibration eligibility correction and regression audit are implemented. The full software suite, scoped compilation, Streamlit AppTest navigation sweep, isolated migration test, and PDF provenance regression all passed. This verdict covers software behavior only; no real camera pose or physical measurement accuracy was established.
 
-## 1. Commands and observed results
+## Runtime and execution evidence
 
-- `.venv\\Scripts\\python.exe --version` → `Python 3.12.14`.
-- `.venv\\Scripts\\python.exe -m pip install -r requirements.txt` → failed; DNS lookup for PyPI failed and pip could not find/download `numpy`.
-- `.venv\\Scripts\\python.exe -m pytest -q` → `No module named pytest`.
-- `.venv\\Scripts\\python.exe -m compileall app.py config core database ui tests` → passed, exit 0.
-- `.venv\\Scripts\\python.exe -m streamlit run app.py` → `No module named streamlit`.
-- `git diff --check` → passed; only Git line-ending notices.
+- Interpreter: project `.venv`, CPython 3.12.14, based on `C:\\Program Files\\WindowsApps\\OpenAI.CodexPrimaryRuntime.v26-1116-1220-0_26.1116.1220.0_x64__3k8sg7r9htsxt\\dependencies\\python\\python.exe`.
+- `python -m pip install -r requirements.txt` completed in the project `.venv`. Verified versions: NumPy 2.2.6, OpenCV headless 4.12.0.88, Pillow 11.3.0, Streamlit 1.45.1, streamlit-image-coordinates 0.3.1, pytest 8.4.2, SQLAlchemy 2.0.58, Plotly 5.24.1, ReportLab 4.5.1, requests 2.34.2.
+- `.venv\\Scripts\\python.exe -m pytest -q` — **67 passed, 0 failed, 0 skipped**.
+- `.venv\\Scripts\\python.exe -m compileall app.py config core database ui tests` — **passed**.
+- `.venv\\Scripts\\python.exe -m pytest tests/test_day2.py::test_all_streamlit_navigation_pages_render_without_exceptions -q` — **1 passed**. AppTest rendered all 12 navigation pages without exceptions against a temporary SQLite database.
+- `.venv\\Scripts\\python.exe -m pytest tests/test_station_calibration.py::test_legacy_profile_migration_preserves_inspection_and_defaults_unverified -q` — **1 passed** against a temporary legacy SQLite database.
+- `.venv\\Scripts\\python.exe -m pytest tests/test_station_calibration.py::test_inspection_retains_station_and_calibration_version -q` — **1 passed**; PDF text was inspected and station/profile ID/version, source, and physical reference status matched the saved inspection/profile.
+- `git diff --check` — **passed** (line-ending normalization notices only).
 
-Interpreter used: project `.venv` based on CPython 3.12.14 at `C:\\Program Files\\WindowsApps\\OpenAI.CodexPrimaryRuntime.v26-1116-1220-0_26.1116.1220.0_x64__3k8sg7r9htsxt\\dependencies\\python\\python.exe`. No requirements are installed in that environment. Consequently, tests collected/passed/failed/skipped: **not applicable; pytest did not start**.
+## Eligibility states and behavior
 
-## 2. Implemented corrections and regression coverage
+The implementation distinguishes these states:
 
-- Manual calibration override clears station/profile provenance. The calibration remains bound to the current frame; a new frame or station requires a fresh compatible station load or manual calibration.
-- Explicit clear is frame-scoped and suppresses automatic profile reload on that same frame. Station profile reuse requires matching station/profile identity, capture source, and full frame resolution.
-- Station reuse is restricted to compatible fixed capture source types and exact source ID and resolution. Uploaded photos, video frames, changed resolution/crops/rotations, and different cameras do not inherit fixed-station calibration. Identical dimensions alone do not establish the camera pose.
-- Profile saves validate the payload frame dimensions and source identity against the station record.
-- A geometrically valid but physically unverified profile does not load for inspection. An operator acknowledgment is stored as an acknowledgment and leaves physical verification `NOT_PHYSICALLY_VERIFIED`. A physical reference check compares both dimensions, calculates maximum absolute error, and applies the configured threshold. A physical PASS marks the profile verified and eligible; a FAIL marks it invalid and inactive.
-- Inspection persistence validates that any station profile belongs to the selected station and is active and eligible. Studio saves station/profile linkage only when that exact profile supplied the current calibration.
-- Regression tests were added for provenance switching/override/clear/reload, compatibility, profile persistence/versioning, physical-reference pass/fail, acknowledgment status, and inspection/PDF linkage. **They were not run.**
+| State | Meaning | Operational effect |
+|---|---|---|
+| `validation_status` | Software geometric validation of the saved transform | Must be `VALID`; it does not establish physical accuracy. |
+| `physical_verification_status` | Independent known-reference result | Must be `PASS`; acknowledgment remains `NOT_PHYSICALLY_VERIFIED`. |
+| `active` | Current administrative profile lifecycle/version flag | May be true during setup while the profile is still ineligible. A failed check deactivates it. |
+| Inspection eligibility | Derived gate for fixed-station dimensional use | Requires valid geometry, active profile, physical status `PASS`, profile status `VERIFIED`, matching active station camera/source, and matching frame resolution/source type. |
 
-## 3. Acceptance evidence by requested area
+`save_calibration(..., "VALID")` records software-valid geometry as `UNVERIFIED` and `NOT_PHYSICALLY_VERIFIED`. `active_calibration()` only returns physically passed, verified profiles and also checks station-camera and source identity. `InspectionRepository.create()` independently rejects an unverified, failed, inactive, or wrong-station profile. A successful measured-reference check computes the maximum absolute width/height error and applies the configured threshold before marking the profile `VERIFIED` and eligible. A failed check preserves its event, marks the profile invalid, and deactivates it. An operator acknowledgment cannot grant eligibility.
 
-| Area | Result |
-|---|---|
-| Python syntax compilation | **Verified** with scoped `compileall`. |
-| Test suite and total test counts | **Not run**; pytest unavailable. No test totals are claimed. |
-| Streamlit navigation/AppTest and UI acceptance | **Not run**; Streamlit unavailable. |
-| Database migration and restart/profile reuse | **Not run**. The operational database was not opened for migration in this pass. |
-| Station/profile provenance and PDF metadata | Code and unexecuted isolated tests updated; runtime/database/PDF comparison **not verified**. |
-| Product/variant, standards approval, segmentation, calibrated measurement, PASS/FAIL/INCOMPLETE, history, CSV, analytics, error handling | **Not run**. |
-| Webcam, browser capture, video, camera movement, Frigate and real hardware | **Not verified**. Source/resolution/crop/rotation rules have code-level regression cases only. |
-| Physical accuracy | **NOT PHYSICALLY VERIFIED**. No reference object or ground truth was supplied. Synthetic geometry is not physical evidence. |
+Station Setup and Measurement Studio now explain geometric validity, administrative activity, physical verification, eligibility, and the block reason. Setup can still save unverified geometry and synthetic software calibration tests remain possible without labeling physical accuracy as verified. Compatible use still requires the configured fixed source and full frame geometry; matching resolution alone cannot prove the camera/table pose stayed fixed.
 
-The reusable inspection workflow should require an independently verified station reference during setup/verification, not a ruler for each routine item. Reverify after camera, lens, table, crop, zoom, or pose changes. No accuracy claim is made until real reference trials have been recorded.
+## Regression and acceptance results
 
-## 4. Database and historical data
+- Regression tests prove a `VALID` but physically unverified profile is not returned by `active_calibration()` and cannot be attached to an operational inspection.
+- A reference-based PASS with error within threshold enables profile reuse and inspection association; a measured reference exceeding threshold is recorded as FAIL and deactivates the profile.
+- Operator acknowledgment leaves the profile physically unverified and ineligible.
+- Camera reassignment, source ID changes, frame resolution changes, incompatible source types, uploads, video frames, crops, and rotation do not inherit station calibration.
+- Station switching, manual override, explicit clear, reload, versioning, persistence after session restart, and inspection/PDF linkage are covered by the passing regression suite.
+- Existing isolated workflow tests exercise image-derived PASS, FAIL recording, and INCOMPLETE outcomes; tests use temporary databases/artifact paths. The station-specific repository test rejects unverified linkage and saves an eligible station-linked inspection.
+- The PDF regression compares its rendered text with the related saved rows: station code, calibration profile database ID, version, source identifier, and physical reference status.
+- A temporary legacy-schema migration test confirmed an existing inspection row and profile row remain unchanged/readable. Missing verification columns receive `NOT_PHYSICALLY_VERIFIED` and `UNVERIFIED`; such a legacy profile is not operationally eligible.
 
-Schema migration behavior has not been executed in this pass. The tracked operational SQLite database was left untouched. Earlier recorded hash: `BE17F7DD2E191DCB41D2C7410DD628240E10F6A58940EE81091CBAE9B116EF0B`; it must be rechecked in a runnable environment before deployment. New database defaults distinguish profile geometry status from physical verification status; historical records were not rewritten.
+## Data preservation
 
-## 5. Reporting and remaining requirements
+Tests used temporary SQLite databases. The operational database was not migrated or reset. Its SHA-256 before and after testing is unchanged: `BE17F7DD2E191DCB41D2C7410DD628240E10F6A58940EE81091CBAE9B116EF0B`.
 
-PDF and CSV fields were not compared against newly saved measurement/database rows because end-to-end execution was blocked. No browser/UI review was completed. No report claims tests or physical results that were not observed. The previously referenced `Sizing app.pdf` and supplemental calibration guide files were not present in the workspace for this pass, so their requirements could not be re-audited.
+## Remaining limitations
 
-## 6. Required next verification
+- **Physical accuracy remains unverified.** No trusted physical reference, garment, plate, or production measurement was supplied. The software test references are synthetic test inputs and are not real-world accuracy evidence.
+- Real camera movement, tilt, lens/focus/zoom changes, and table movement require on-site reference rechecks; resolution matching cannot detect them.
+- No live webcam/camera hardware, browser camera, Frigate service, RTSP stream, or production environment was available for verification.
+- AppTest is a headless UI test, not a browser screenshot or live-server/camera test.
 
-Run from a network-enabled project environment: install `requirements.txt`, execute `pytest -q`, run the Streamlit AppTest pages, launch the app and verify workflows against temporary databases/directories, inspect resulting PDF/CSV values against saved rows, and conduct physical reference measurements at the fixed station. Update this report only with observed outputs. Until then, the deliverable remains **NOT ACCEPTED**.
-
-Detailed command output and current test limitations: [TEST_RESULTS.md](TEST_RESULTS.md).
+The factory workflow can reuse a fixed profile after an administrator performs an independent physical-reference PASS; a ruler is not required for each routine inspection. Recheck after any change to the camera, lens, table, framing, crop, zoom, or pose. Do not interpret this software acceptance as a claim of real-world dimensional accuracy.

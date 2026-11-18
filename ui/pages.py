@@ -64,6 +64,7 @@ def render_station_setup() -> None:
     st.title("Inspection Station Setup")
     st.caption("Set up a fixed camera and inspection plane once. Reuse requires the same camera pose and table geometry.")
     st.warning("Resolution checks cannot detect camera movement, tilt, rotation, crop, or zoom. Verify the station with a visible fixed reference after any disturbance and periodically per site policy.")
+    st.info("State meanings: software geometry VALID means the homography passed geometric checks; Active means this is the current administratively enabled version; inspection eligible requires an independent physical reference check with status PASS and an exact match to the configured station camera and source. An operator acknowledgment alone never makes a profile eligible.")
     init_db()
     with get_db_session() as session:
         station_repo = StationRepository(session)
@@ -126,6 +127,8 @@ def render_station_setup() -> None:
                     "reference_points": profile.reference_points,
                     "output_size": profile.output_size, "pixels_per_cm": profile.pixels_per_cm,
                     "timestamp": profile.timestamp, "notes": profile.notes,
+                    "image_width": profile.image_width, "image_height": profile.image_height,
+                    "camera_id": profile.camera_id, "source": profile.source,
                     "camera_geometry_warning": "Movement, crop, zoom and focus change are not inferred from resolution alone.",
                 }
                 saved = station_repo.save_calibration(station.id, station.camera_id,
@@ -137,11 +140,11 @@ def render_station_setup() -> None:
                     .order_by(StationCalibrationProfile.version.desc()).all())
         if profiles:
             st.subheader("Calibration history")
-            st.dataframe([{"Version": p.version, "Status": p.validation_status, "Active": p.active,
+            st.dataframe([{"Version": p.version, "Geometry": p.validation_status, "Active (lifecycle)": p.active,
+                           "Operational eligibility": station_repo.eligibility_reason(p),
                            "Camera ID": p.camera_id, "Frame": f"{p.frame_width}×{p.frame_height}",
                            "Plane (cm)": f"{p.plane_width_cm:g}×{p.plane_height_cm:g}",
-                           "Software geometry": p.validation_status,
-                           "Operator/physical status": p.profile_status,
+                           "Profile state": p.profile_status,
                            "Physical verification": p.physical_verification_status,
                            "Created": p.created_at}
                           for p in profiles], use_container_width=True, hide_index=True)
@@ -160,7 +163,7 @@ def render_station_setup() -> None:
                     measured_width = st.number_input("Image-measured reference width (cm)", min_value=0.0, value=float(latest.plane_width_cm), key=f"measured_width_{latest.id}")
                     measured_height = st.number_input("Image-measured reference height (cm)", min_value=0.0, value=float(latest.plane_height_cm), key=f"measured_height_{latest.id}")
                     threshold = st.number_input("Maximum accepted absolute error (cm)", min_value=0.001, value=0.2, key=f"verify_threshold_{latest.id}")
-                if st.form_submit_button("Record verification", disabled=latest.profile_status not in {"VALID", "UNVERIFIED"}):
+                if st.form_submit_button("Record verification", disabled=latest.profile_status not in {"VALID", "UNVERIFIED", "VERIFIED"}):
                     try:
                         event = station_repo.record_verification(
                             latest.id, verify_result, verify_details, verified_by,
@@ -168,7 +171,7 @@ def render_station_setup() -> None:
                             measured_width_cm=measured_width, measured_height_cm=measured_height,
                             threshold_cm=threshold)
                         session.commit()
-                        if verify_result == "FAIL":
+                        if event.result == "FAIL":
                             st.error("Verification failed. The profile was deactivated; use pixel-only inspection until recalibrated.")
                         elif event.verification_type == "OPERATOR_ACKNOWLEDGMENT":
                             st.warning("Operator acknowledgment recorded. Physical status remains NOT PHYSICALLY VERIFIED.")

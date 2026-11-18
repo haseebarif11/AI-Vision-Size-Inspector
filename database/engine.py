@@ -131,7 +131,7 @@ def init_db(engine: Engine | None = None) -> None:
         },
         "station_calibration_profiles": {
             "physical_verification_status": "VARCHAR(32) NOT NULL DEFAULT 'NOT_PHYSICALLY_VERIFIED'",
-            "profile_status": "VARCHAR(32) NOT NULL DEFAULT 'VALID'",
+            "profile_status": "VARCHAR(32) NOT NULL DEFAULT 'UNVERIFIED'",
         },
         "calibration_verification_events": {
             "verification_type": "VARCHAR(32) NOT NULL DEFAULT 'OPERATOR_ACKNOWLEDGMENT'",

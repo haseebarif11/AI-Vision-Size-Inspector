@@ -164,9 +164,11 @@ def generate_inspection_pdf(
             Paragraph(
                 "<br/>".join(filter(None, [
                     f"Method: {inspection.calibration_profile.method}" if inspection.calibration_profile else None,
-                    (f"Station {inspection.station.station_code} · Profile v{inspection.station_calibration_profile.version}"
+                    (f"Station {inspection.station.station_code} · Profile #{inspection.station_calibration_profile.id} v{inspection.station_calibration_profile.version}"
                      if getattr(inspection, "station_calibration_profile", None) else None),
                     (f"Source: {inspection.station_calibration_profile.source_identifier}"
+                     if getattr(inspection, "station_calibration_profile", None) else None),
+                    (f"Physical reference: {inspection.station_calibration_profile.physical_verification_status}"
                      if getattr(inspection, "station_calibration_profile", None) else None),
                     "Uncalibrated" if not inspection.calibration_profile and not getattr(inspection, "station_calibration_profile", None) else None,
                 ])),

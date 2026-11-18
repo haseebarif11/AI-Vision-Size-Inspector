@@ -367,6 +367,7 @@ def _load_station_profile(image) -> None:
             return
         profile = repo.active_calibration(station.id, (width, height))
         if profile is None:
+            latest = repo.latest_calibration(station.id)
             action = station_profile_action(st.session_state, identity, station.id, -1)
             if action not in {"manual_override", "cleared"}:
                 st.session_state.calibration = None
@@ -374,7 +375,11 @@ def _load_station_profile(image) -> None:
                 st.session_state.inspection = None
                 st.session_state.working_bgr = None
                 st.session_state.processed_frame_identity = None
-                st.error("CALIBRATION REQUIRED — no valid active profile matches this station and frame resolution. Pixel-only inspection remains available.")
+                if latest is not None and latest.frame_width == width and latest.frame_height == height:
+                    reason = repo.eligibility_reason(latest)
+                    st.error(f"CALIBRATION BLOCKED — profile v{latest.version} is not eligible for dimensional inspection. {reason} Geometry-only VALID status and operator acknowledgment do not establish physical accuracy. Pixel-only inspection remains available.")
+                else:
+                    st.error("CALIBRATION REQUIRED — no profile matches this station and frame resolution. Pixel-only inspection remains available.")
             return
         action = station_profile_action(st.session_state, identity, station.id, profile.id)
         if action in {"manual_override", "cleared"}:
@@ -415,7 +420,7 @@ def _load_station_profile(image) -> None:
             st.session_state.processed_frame_identity = None
             st.error(f"CALIBRATION REQUIRED — saved profile failed integrity validation ({exc}). Pixel-only inspection remains available.")
             return
-        st.caption(f"Active fixed profile v{profile.version} · VALID · camera {profile.camera_id or 'unassigned'} · matching frame {width}×{height}. Movement is not detectable from resolution alone.")
+        st.caption(f"{repo.eligibility_reason(profile)} Profile v{profile.version} · camera {profile.camera_id or 'unassigned'} · matching frame {width}×{height}. Movement is not detectable from resolution alone.")
         mark_station_profile_loaded(st.session_state, identity, station.id, profile.id,
                                     calibration, profile.source_identifier or "")
 

@@ -744,7 +744,8 @@ class InspectionRepository:
         if station_calibration_profile_id is not None:
             station_profile = self.session.get(StationCalibrationProfile, station_calibration_profile_id)
             if (station_profile is None or station_profile.validation_status != "VALID"
-                    or station_profile.profile_status not in {"VALID", "VERIFIED"} or not station_profile.active
+                    or station_profile.profile_status != "VERIFIED"
+                    or station_profile.physical_verification_status != "PASS" or not station_profile.active
                     or station_profile.station_id != station_id):
                 raise RepositoryError("Inspection station calibration reference is missing, unverified, inactive, or belongs to another station.", "invalid_station_calibration")
         if any(m.get("actual_cm") is None and str(m.get("status", "")).upper() in {"PASS", "FAIL"} for m in measurements):
@@ -1233,7 +1234,8 @@ class StationRepository:
             frame_height=frame_height, plane_width_cm=plane_width_cm,
             plane_height_cm=plane_height_cm, calibration_data_json=json.dumps(calibration_data),
             validation_status="VALID" if status == "UNVERIFIED" else status,
-            profile_status="UNVERIFIED" if status == "UNVERIFIED" else status,
+            profile_status="UNVERIFIED" if status in {"VALID", "UNVERIFIED"} else "INVALID",
+            physical_verification_status="NOT_PHYSICALLY_VERIFIED",
             validation_notes=validation_notes,
             operator_notes=operator_notes, active=status in {"VALID", "UNVERIFIED"},
         )
@@ -1246,7 +1248,8 @@ class StationRepository:
             .filter(StationCalibrationProfile.station_id == station_id,
                     StationCalibrationProfile.active.is_(True),
                     StationCalibrationProfile.validation_status == "VALID",
-                    StationCalibrationProfile.profile_status.in_(("VALID", "VERIFIED")))
+                    StationCalibrationProfile.profile_status == "VERIFIED",
+                    StationCalibrationProfile.physical_verification_status == "PASS")
                .order_by(desc(StationCalibrationProfile.version)).first())
         if row is None or (frame_size and frame_size != (row.frame_width, row.frame_height)):
             return None
@@ -1270,7 +1273,34 @@ class StationRepository:
                 return None
         except (KeyError, IndexError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
             return None
+        station = self.session.get(InspectionStation, station_id)
+        if (station is None or not station.active or station.camera_id != row.camera_id
+                or not station.source_identifier or station.source_identifier != row.source_identifier):
+            return None
         return row
+
+    def latest_calibration(self, station_id: int) -> StationCalibrationProfile | None:
+        return (self.session.query(StationCalibrationProfile)
+                .filter_by(station_id=station_id)
+                .order_by(desc(StationCalibrationProfile.version)).first())
+
+    def eligibility_reason(self, profile: StationCalibrationProfile) -> str:
+        """Explain whether a profile is eligible for operational dimensions."""
+        if not profile.active:
+            return "Blocked: profile is inactive."
+        if profile.validation_status != "VALID":
+            return f"Blocked: software geometry status is {profile.validation_status}."
+        if (profile.profile_status != "VERIFIED"
+                or profile.physical_verification_status != "PASS"):
+            return "Blocked: an independent physical reference check must PASS."
+        station = self.session.get(InspectionStation, profile.station_id)
+        if station is None or not station.active:
+            return "Blocked: station is missing or inactive."
+        if station.camera_id != profile.camera_id:
+            return "Blocked: profile camera differs from the station's assigned camera."
+        if not station.source_identifier or station.source_identifier != profile.source_identifier:
+            return "Blocked: profile source differs from the station's configured capture source."
+        return "Eligible: software geometry is valid, physical reference check passed, and station camera/source match."
 
     def record_verification(self, profile_id: int, result: str, details: str, verified_by: str = "",
                             *, reference_width_cm: float | None = None,
@@ -1310,8 +1340,8 @@ class StationRepository:
         elif verification_type == "PHYSICAL_REFERENCE":
             profile.physical_verification_status = status
         profile.profile_status = ("VERIFIED" if verification_type == "PHYSICAL_REFERENCE" and status == "PASS"
-                                  else ("INVALID" if status == "FAIL" else profile.profile_status))
-        profile.active = bool(profile.validation_status == "VALID" and profile.profile_status in {"VALID", "VERIFIED"})
+                                  else ("INVALID" if status == "FAIL" else "UNVERIFIED"))
+        profile.active = bool(status != "FAIL" and profile.validation_status == "VALID")
         event = CalibrationVerificationEvent(profile_id=profile_id, result=status,
                                              details=details.strip() or None,
                                              verified_by=verified_by.strip() or None,
@@ -1325,6 +1355,7 @@ class StationRepository:
         if status == "FAIL":
             profile.active = False
             profile.validation_status = "INVALID"
+            profile.profile_status = "INVALID"
         self.session.flush()
         return event
 
