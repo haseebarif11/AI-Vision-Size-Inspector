@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
@@ -234,6 +235,13 @@ def _calibrate_tab() -> None:
     _load_station_profile(image)
     settings = st.session_state.settings
     camera_id = st.session_state.get("camera_id") or settings.camera_name
+    frame_identity = _current_frame_identity(image)
+    if st.session_state.get("manual_reference_input_frame") != frame_identity:
+        for key in ("manual_two_point_length_cm", "manual_rectangle_width_cm", "manual_rectangle_height_cm",
+                    "manual_grid_spacing_cm", "manual_aruco_size_cm"):
+            st.session_state[key] = 0.0
+        st.session_state.manual_two_point_length_confirmed = False
+        st.session_state.manual_reference_input_frame = frame_identity
     method = st.radio(
         "Method",
         ["Two-point reference", "Known rectangle", "Fixed table", "Calibration grid", "ArUco marker"],
@@ -247,15 +255,24 @@ def _calibrate_tab() -> None:
             2,
             "Click the two ends of a known straight length that lies on the same plane as the object.",
         )
-        distance = st.number_input("Known length (cm)", min_value=0.0, value=10.0, step=0.1)
-        if st.button("Validate two-point calibration", type="primary"):
+        st.caption("Enter the real physical distance between the two calibration points. This is NOT the length of the unknown object you want to measure.")
+        distance = st.number_input("Known length (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_two_point_length_cm")
+        confirmed = st.checkbox("I measured this reference distance independently and confirm its value.", key="manual_two_point_length_confirmed")
+        valid_distance = _valid_reference_length(distance)
+        if st.button("Validate two-point calibration", type="primary", disabled=not (valid_distance and confirmed)):
             if len(points) < 2:
                 st.error("Select two endpoints before validating.")
+            elif not valid_distance:
+                st.error("Enter a finite, positive measured reference length.")
+            elif not confirmed:
+                st.error("Confirm that this is an independently measured physical reference distance.")
             else:
                 profile = calibrate_two_point(
                     points[0], points[1], float(distance), camera_id=camera_id, image_size=size
                 )
                 _apply_profile(profile, save_fixed=False)
+                if profile.valid:
+                    st.warning("Manual calibration is based on operator-entered reference dimensions; it is not an independently verified fixed-station profile.")
     elif method in {"Known rectangle", "Fixed table"}:
         points = collect_points(
             image,
@@ -263,10 +280,12 @@ def _calibrate_tab() -> None:
             4,
             "Click top-left, top-right, bottom-right, then bottom-left. The order is checked and is not corrected for you.",
         )
-        width = st.number_input("Reference width (cm)", min_value=0.0, value=30.0, step=0.1)
-        height = st.number_input("Reference height (cm)", min_value=0.0, value=20.0, step=0.1)
+        st.caption("Enter dimensions measured from the physical reference rectangle. Do not use the unknown object's dimensions.")
+        width = st.number_input("Reference width (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_rectangle_width_cm")
+        height = st.number_input("Reference height (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_rectangle_height_cm")
         label = "Validate rectangle and rectify" if method == "Known rectangle" else "Validate and save fixed table"
-        if st.button(label, type="primary"):
+        dimensions_valid = _valid_reference_length(width) and _valid_reference_length(height)
+        if st.button(label, type="primary", disabled=not dimensions_valid):
             if len(points) < 4:
                 st.error("Select all four corners in the stated order.")
             else:
@@ -277,8 +296,9 @@ def _calibrate_tab() -> None:
         st.caption("Use a printed chessboard grid lying flat on the inspection plane. Rows and columns are inner intersections; grid spacing must be independently known.")
         grid_columns = st.number_input("Inner grid columns", min_value=2, max_value=40, value=8, step=1)
         grid_rows = st.number_input("Inner grid rows", min_value=2, max_value=40, value=6, step=1)
-        spacing = st.number_input("Grid intersection spacing (cm)", min_value=0.1, value=2.0, step=0.1)
-        if st.button("Detect and validate grid", type="primary"):
+        spacing = st.number_input("Grid intersection spacing (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_grid_spacing_cm")
+        st.caption("Enter the independently measured distance between adjacent printed grid intersections.")
+        if st.button("Detect and validate grid", type="primary", disabled=not _valid_reference_length(spacing)):
             profile = guard(lambda: calibrate_grid(image, int(grid_columns), int(grid_rows), float(spacing), camera_id=camera_id))
             if profile is not None:
                 _apply_profile(profile, save_fixed=False)
@@ -287,9 +307,10 @@ def _calibrate_tab() -> None:
             st.warning("This OpenCV build has no ArUco detector. Use another calibration method.")
         else:
             st.caption("Dictionary DICT_4X4_50. The size is the printed black outer square, in centimetres.")
-            marker_cm = st.number_input("Printed marker size (cm)", min_value=0.0, value=5.0, step=0.1)
+            st.caption("Enter the measured outer black-square size of this specific printed marker; no standard print size is assumed.")
+            marker_cm = st.number_input("Printed marker size (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_aruco_size_cm")
             marker_id = st.number_input("Marker id (optional, -1 uses the first)", min_value=-1, value=-1, step=1)
-            if st.button("Detect marker and calibrate", type="primary"):
+            if st.button("Detect marker and calibrate", type="primary", disabled=not _valid_reference_length(marker_cm)):
                 chosen = None if int(marker_id) < 0 else int(marker_id)
                 profile = guard(
                     lambda: calibrate_aruco(
@@ -430,6 +451,15 @@ def _current_frame_identity(image):
         st.session_state.get("source_name"), st.session_state.get("camera_id"),
         st.session_state.get("capture_timestamp"), int(image.shape[1]), int(image.shape[0]),
     )
+
+
+def _valid_reference_length(value: object) -> bool:
+    """Physical calibration inputs must be finite and strictly positive."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(number) and number > 0
 
 
 def _segment_tab() -> None:
@@ -844,6 +874,10 @@ def _show_active_calibration() -> None:
         f"Method {profile.method} · source {profile.source} · camera {profile.camera_id or 'unspecified'} · "
         f"perspective corrected: {'yes' if profile.perspective_corrected else 'no'}."
     )
+    if st.session_state.get("station_calibration_profile_id") is not None:
+        st.success("Calibration provenance: independently reference-verified fixed-station profile.")
+    else:
+        st.warning("Calibration provenance: operator-entered per-image reference. This is not an independently verified fixed-station profile.")
 
 
 def _store_frame(image, source_name: str, camera_id: str) -> None:
@@ -870,6 +904,11 @@ def _store_frame(image, source_name: str, camera_id: str) -> None:
         st.session_state[point_key] = []
     for click_key in ("two_point_last_click", "rectangle_last_click", "station_calibration_corners_last_click"):
         st.session_state[click_key] = None
+    # A new frame requires fresh, intentional physical-reference inputs.
+    for key in ("manual_two_point_length_cm", "manual_rectangle_width_cm", "manual_rectangle_height_cm",
+                "manual_grid_spacing_cm", "manual_aruco_size_cm"):
+        st.session_state[key] = 0.0
+    st.session_state.manual_two_point_length_confirmed = False
     st.session_state.capture_timestamp = datetime.now(timezone.utc).timestamp()
     st.session_state.calibration_source_type = None
     if source_name.startswith("sample") or "synthetic" in source_name:

@@ -13,12 +13,24 @@ def inject_css() -> None:
             background: #0f172a;
             color: #e2e8f0;
         }
-        [data-testid="stSidebar"] * {
+        [data-testid="stSidebar"] p,
+        [data-testid="stSidebar"] label,
+        [data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
             color: #e2e8f0;
         }
         [data-testid="stSidebar"] [data-testid="stRadio"] label {
             padding: 0.35rem 0.55rem;
             border-radius: 8px;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) {
+            background: #115e59;
+            color: #ffffff;
+            outline: 2px solid #5eead4;
+            outline-offset: 1px;
+        }
+        [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) p {
+            color: #ffffff;
+            font-weight: 700;
         }
         [data-testid="stSidebar"] hr {
             border-color: #334155;
@@ -31,6 +43,38 @@ def inject_css() -> None:
         h1, h2, h3 {
             letter-spacing: -0.02em;
             font-weight: 650;
+        }
+        [data-testid="stWidgetLabel"] p,
+        [data-testid="stMarkdownContainer"] p,
+        [data-testid="stCaptionContainer"] {
+            color: #142033;
+        }
+        [data-testid="stTextInput"] input,
+        [data-testid="stNumberInput"] input,
+        [data-testid="stTextArea"] textarea,
+        [data-testid="stSelectbox"] [data-baseweb="select"] > div {
+            color: #142033 !important;
+            background-color: #ffffff !important;
+        }
+        [data-testid="stTextInput"] input::placeholder,
+        [data-testid="stTextArea"] textarea::placeholder {
+            color: #526174 !important;
+            opacity: 1;
+        }
+        [data-testid="stTextInput"] input:disabled,
+        [data-testid="stNumberInput"] input:disabled,
+        [data-testid="stTextArea"] textarea:disabled {
+            color: #475569 !important;
+            background-color: #e8edf4 !important;
+            opacity: 1 !important;
+        }
+        [data-testid="stDataFrame"] {
+            color: #142033;
+        }
+        button:focus-visible, input:focus-visible, textarea:focus-visible,
+        [role="radio"]:focus-visible, [role="checkbox"]:focus-visible {
+            outline: 3px solid #0f766e !important;
+            outline-offset: 2px !important;
         }
         .qc-card {
             background: #ffffff;
@@ -85,7 +129,7 @@ def inject_css() -> None:
         .pill-auto { background: #dbeafe; color: #1e3a8a; }
         .pill-manual { background: #ede9fe; color: #5b21b6; }
         .pill-geometry { background: #e2e8f0; color: #0f172a; }
-        .pill-unavailable { background: #f1f5f9; color: #64748b; }
+        .pill-unavailable { background: #f1f5f9; color: #526174; }
         div[data-testid="stMetric"] {
             background: #ffffff;
             border: 1px solid #e2e8f0;

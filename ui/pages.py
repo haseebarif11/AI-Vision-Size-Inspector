@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,14 @@ from core.calibration import calibrate_fixed_table
 from ui.components import collect_points
 
 
+def _positive_finite(value: object) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(number) and number > 0
+
+
 # =====================================================================
 # 1. OVERVIEW / DASHBOARD
 # =====================================================================
@@ -103,18 +112,20 @@ def render_station_setup() -> None:
         if st.session_state.get("station_calibration_frame_signature") != frame_signature:
             st.session_state.station_calibration_corners_points = []
             st.session_state.station_calibration_corners_last_click = None
+            st.session_state.station_plane_width_cm = 0.0
+            st.session_state.station_plane_height_cm = 0.0
             st.session_state.station_calibration_frame_signature = frame_signature
         st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), caption=f"Calibration frame · {frame.shape[1]} × {frame.shape[0]}", use_container_width=True)
         points = collect_points(frame, "station_calibration_corners", 4, "Select the known rectangular inspection area corners in clockwise order, starting at top-left.")
         c1, c2 = st.columns(2)
         with c1:
-            width_cm = st.number_input("Inspection plane width (cm)", min_value=0.1, value=60.0)
+            width_cm = st.number_input("Inspection plane width (cm)", min_value=0.0, value=0.0, key="station_plane_width_cm")
         with c2:
-            height_cm = st.number_input("Inspection plane height (cm)", min_value=0.1, value=80.0)
+            height_cm = st.number_input("Inspection plane height (cm)", min_value=0.0, value=0.0, key="station_plane_height_cm")
         operator_notes = st.text_input("Calibration / reference details", placeholder="Known plate or grid ID; setup notes")
         if not station.source_identifier:
             st.warning("Add the exact capture source identifier to the station registration before activating a reusable profile.")
-        if st.button("Validate calibration profile", type="primary", disabled=len(points) != 4 or not station.source_identifier):
+        if st.button("Validate calibration profile", type="primary", disabled=len(points) != 4 or not station.source_identifier or not _positive_finite(width_cm) or not _positive_finite(height_cm)):
             profile = calibrate_fixed_table(points, width_cm, height_cm,
                 camera_id=str(station.camera_id or station.station_code),
                 source=station.source_identifier or station.station_code,
@@ -158,12 +169,13 @@ def render_station_setup() -> None:
                 verify_details = st.text_area("Reference ID and verification notes *", key=f"verify_details_{latest.id}")
                 ref_width = ref_height = measured_width = measured_height = threshold = None
                 if verify_mode == "Measured physical reference":
-                    ref_width = st.number_input("Verified reference width (cm)", min_value=0.001, value=float(latest.plane_width_cm), key=f"ref_width_{latest.id}")
-                    ref_height = st.number_input("Verified reference height (cm)", min_value=0.001, value=float(latest.plane_height_cm), key=f"ref_height_{latest.id}")
-                    measured_width = st.number_input("Image-measured reference width (cm)", min_value=0.0, value=float(latest.plane_width_cm), key=f"measured_width_{latest.id}")
-                    measured_height = st.number_input("Image-measured reference height (cm)", min_value=0.0, value=float(latest.plane_height_cm), key=f"measured_height_{latest.id}")
+                    ref_width = st.number_input("Verified reference width (cm)", min_value=0.0, value=0.0, key=f"ref_width_{latest.id}")
+                    ref_height = st.number_input("Verified reference height (cm)", min_value=0.0, value=0.0, key=f"ref_height_{latest.id}")
+                    measured_width = st.number_input("Image-measured reference width (cm)", min_value=0.0, value=0.0, key=f"measured_width_{latest.id}")
+                    measured_height = st.number_input("Image-measured reference height (cm)", min_value=0.0, value=0.0, key=f"measured_height_{latest.id}")
                     threshold = st.number_input("Maximum accepted absolute error (cm)", min_value=0.001, value=0.2, key=f"verify_threshold_{latest.id}")
-                if st.form_submit_button("Record verification", disabled=latest.profile_status not in {"VALID", "UNVERIFIED", "VERIFIED"}):
+                dimensions_supplied = (verify_mode == "Operator acknowledgment only" or all(_positive_finite(value) for value in (ref_width, ref_height, measured_width, measured_height)))
+                if st.form_submit_button("Record verification", disabled=latest.profile_status not in {"VALID", "UNVERIFIED", "VERIFIED"} or not dimensions_supplied):
                     try:
                         event = station_repo.record_verification(
                             latest.id, verify_result, verify_details, verified_by,
@@ -240,7 +252,7 @@ def render_overview() -> None:
             st.subheader("Inspection Decisions Distribution")
             labels = ["PASS", "FAIL", "INCOMPLETE"]
             values = [analytics["pass_count"], analytics["fail_count"], analytics["incomplete_count"]]
-            colors = ["#16a34a", "#dc2626", "#d97706"]
+            colors = ["#166534", "#b91c1c", "#92400e"]
 
             if sum(values) > 0:
                 fig_pie = go.Figure(
@@ -286,7 +298,7 @@ def render_overview() -> None:
                 x="date",
                 y="count",
                 color="status",
-                color_discrete_map={"PASS": "#16a34a", "FAIL": "#dc2626", "INCOMPLETE": "#d97706"},
+                color_discrete_map={"PASS": "#166534", "FAIL": "#b91c1c", "INCOMPLETE": "#92400e"},
                 barmode="group",
                 labels={"date": "Inspection Date", "count": "Inspections Count", "status": "Result"},
             )
@@ -918,7 +930,7 @@ def render_history() -> None:
         if insp_record:
             # Metadata Summary Card
             stat = insp_record.overall_status
-            stat_color = "#16a34a" if stat == "PASS" else ("#dc2626" if stat == "FAIL" else "#d97706")
+            stat_color = "#166534" if stat == "PASS" else ("#b91c1c" if stat == "FAIL" else "#92400e")
             st.markdown(
                 f"### Inspection `{insp_record.inspection_number}` — "
                 f"<span style='color:{stat_color}; font-weight:bold;'>{stat}</span>",

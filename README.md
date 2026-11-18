@@ -36,6 +36,8 @@ Synthetic tests compare rectangles, circles, a warped plane, persistence, tolera
 
 Physical accuracy records require real ruler/tape ground truth. Current software, browser, and hardware verification limits are in `REMAINING_VALIDATION_REPORT.md`.
 
+Calibration input safety and UI contrast changes, measured contrast ratios, and regression results are documented in `UI_CALIBRATION_FIX_REPORT.md`.
+
 Create the portable share archive with:
 
 ```powershell

@@ -117,7 +117,11 @@ def _draw_measurements(canvas: np.ndarray, measurements: list[Measurement], labe
         p2 = (int(round(item.points[1][0])), int(round(item.points[1][1])))
         cv2.circle(canvas, p1, 4, (200, 90, 20), -1)
         cv2.circle(canvas, p2, 4, (200, 90, 20), -1)
-        cv2.line(canvas, p1, p2, (200, 90, 20), 2)
+        # Dark outline plus bright core remains visible on pale and dark fabric,
+        # mask fills, and calibration overlays. Color distinguishes dimensions.
+        line_colour = (30, 220, 250) if "width" in item.label.lower() else (255, 180, 30)
+        cv2.line(canvas, p1, p2, (10, 10, 10), 5, cv2.LINE_AA)
+        cv2.line(canvas, p1, p2, line_colour, 2, cv2.LINE_AA)
         if not labels:
             continue
         text = _label_text(item)
