@@ -34,9 +34,15 @@ python scripts\generate_samples.py
 
 Synthetic tests compare rectangles, circles, a warped plane, persistence, tolerance decisions, exchange, reporting, and integrations. They do not establish real-world accuracy. Follow the physical verification steps in the Accuracy Validation page before trusting centimetre results. Current test evidence and its limits are in `TEST_RESULTS.md`.
 
-Physical accuracy records require real ruler/tape ground truth. Frigate and physical cameras have not been live-tested in this environment; see `FINAL_VERIFIED_ACCEPTANCE_REPORT.md`.
+Physical accuracy records require real ruler/tape ground truth. Current software, browser, and hardware verification limits are in `REMAINING_VALIDATION_REPORT.md`.
 
-`AI Vision Size Inspector - Complete Project.zip` is the portable project archive. The current acceptance verdict and evidence are in `FINAL_VERIFIED_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`.
+Create the portable share archive with:
+
+```powershell
+python scripts\build_release_zip.py
+```
+
+The archive contains the app source, setup guides, tests, and synthetic sample images. It excludes the local operational database, uploaded images, inspection evidence, generated PDFs, secrets, and virtual environments. A fresh copy creates an empty local database on first run. The current validation evidence is in `REMAINING_VALIDATION_REPORT.md` and `TEST_RESULTS.md`.
 
 ## Demonstration steps
 
@@ -48,7 +54,7 @@ Physical accuracy records require real ruler/tape ground truth. Frigate and phys
 6. Open Analytics to filter stored records, or Accuracy Validation to enter actual tape/ruler ground truth. Keep synthetic captures separate from physical accuracy trials.
 7. Optionally configure Frigate using `FRIGATE_SETUP.md`; without it, the rest of the app works normally.
 
-Station calibration and current verification limitations are documented in `FINAL_VERIFIED_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`. Physical accuracy remains unverified until trusted physical trials are recorded.
+Station calibration and current verification limitations are documented in `REMAINING_VALIDATION_REPORT.md` and `TEST_RESULTS.md`. Physical accuracy remains unverified until trusted physical trials are recorded.
 
 ### Fixed-station calibration notes
 
@@ -78,16 +84,13 @@ Automatic garment landmarks are used only when the silhouette supports them. Che
 | `ui/` | Pages and widgets |
 | `config/settings.py` | Limits, camera index, segmentation defaults |
 | `tests/` | Synthetic ground truth and error paths |
-| `data/samples/` | Generated scenes for the studio picker |
-| `data/calibration/` | Saved fixed-table profile |
-| `data/output/` | Annotated exports and the log |
-| `data/inspections/` | Original and annotated evidence attached to saved inspections |
-| `data/reports/` | Generated PDF inspection reports |
-| `data/references/` | Product-variant reference silhouettes uploaded by an operator |
-| `data/output/_spec_extract.txt` | Extracted text of the source sizing-app requirements |
+| `data/samples/` | Synthetic scenes for the studio picker |
+| `data/inspection_desk.db` | Local-only operational SQLite data; created at first run and excluded from Git and the share archive |
+| `data/calibration/`, `data/output/` | Local calibration profiles, annotated exports, and logs created at runtime |
+| `data/inspections/`, `data/reports/`, `data/references/` | Local inspection evidence, generated PDFs, and uploaded reference images; excluded from Git and the share archive |
 | `FRIGATE_SETUP.md` | Optional Frigate and go2rtc setup |
-| `FINAL_VERIFIED_ACCEPTANCE_REPORT.md` | Consolidated requirement coverage, acceptance verdict, and known limitations |
-| `TEST_RESULTS.md` | Current and historical software test evidence |
+| `REMAINING_VALIDATION_REPORT.md` | Latest software, browser, hardware, and physical validation status |
+| `TEST_RESULTS.md` | Automated test results and evidence |
 
 ## Day 2 should keep
 

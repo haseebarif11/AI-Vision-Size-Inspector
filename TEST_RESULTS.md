@@ -18,6 +18,16 @@
 | `.venv\\Scripts\\python.exe -m pytest tests/test_station_calibration.py::test_inspection_retains_station_and_calibration_version -q` | **1 passed**; generated PDF text matched persisted station/profile ID, version, source, and physical-reference status. |
 | `git diff --check` | **Passed**; line-ending notices only. |
 
+## Final share ZIP validation — 2026-11-18
+
+`AI Vision Size Inspector - Complete Project.zip` was generated with 65 files and checked to exclude databases, generated reports, runtime output, calibration data, secrets, virtual environments, and caches. A fresh extraction was validated using the project virtual environment:
+
+| Command | Result |
+|---|---|
+| `.venv\\Scripts\\python.exe -m pytest -q` (run from extracted project) | **67 passed in 58.41s**. |
+| `.venv\\Scripts\\python.exe -m compileall app.py config core database ui tests` (run from extracted project) | **Passed**, exit 0. |
+| `.venv\\Scripts\\python.exe -m pip check` | **No broken requirements found.** |
+
 ## Calibration eligibility regression evidence
 
 - A profile saved with `validation_status=VALID` starts physically `NOT_PHYSICALLY_VERIFIED`; it can remain the active setup version but `active_calibration()` returns `None`.
@@ -31,6 +41,6 @@
 
 ## Data safety and limits
 
-Test databases are created under pytest temporary directories; AppTest replaces the app engine with a temporary SQLite database. The operational SQLite file hash is unchanged before/after: `BE17F7DD2E191DCB41D2C7410DD628240E10F6A58940EE81091CBAE9B116EF0B`.
+Test databases are created under pytest temporary directories; AppTest replaces the app engine with a temporary SQLite database. A historical test run recorded operational SQLite SHA-256 `BE17F7DD2E191DCB41D2C7410DD628240E10F6A58940EE81091CBAE9B116EF0B`. The operational database remains local and is excluded from Git and the share archive; this packaging cleanup does not replace or delete the local file. That historical hash is not asserted as the current hash.
 
 No live camera, camera-movement trial, browser camera, Frigate service, RTSP source, or physical known-size object was available. Physical accuracy is **NOT VERIFIED**; synthetic tests do not establish real-world accuracy. Streamlit AppTest verifies headless page rendering and interactions only.

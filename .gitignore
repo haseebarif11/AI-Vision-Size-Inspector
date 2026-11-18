@@ -8,10 +8,13 @@ venv/
 .env
 .streamlit/secrets.toml
 config/user_settings.json
+AI Vision Size Inspector - Complete Project.zip
 data/output/*
-!data/output/.gitkeep
 data/calibration/*.json
-!data/calibration/.gitkeep
+data/inspection_desk.db*
+data/inspections/*
+data/reports/*
+data/references/*
 *.log
 .DS_Store
 Thumbs.db
