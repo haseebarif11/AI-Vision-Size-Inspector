@@ -34,6 +34,8 @@ from database.models import (
     Product,
     ProductVariant,
     SpecificationDimension,
+    CameraSource,
+    StationCalibrationProfile,
 )
 from database.repositories import (
     AccuracyRepository,
@@ -43,15 +45,119 @@ from database.repositories import (
     ProductVariantRepository,
     RepositoryError,
     SpecificationRepository,
+    CameraRepository,
+    StationRepository,
 )
 from database.seed import seed_database, seed_sample_inspections_if_empty
 from ui.components import guard
 from ui.styles import banner, card
+from core.calibration import calibrate_fixed_table
+from ui.components import collect_points
 
 
 # =====================================================================
 # 1. OVERVIEW / DASHBOARD
 # =====================================================================
+
+def render_station_setup() -> None:
+    """Register a fixed station and save validated planar calibration versions."""
+    st.title("Inspection Station Setup")
+    st.caption("Set up a fixed camera and inspection plane once. Reuse requires the same camera pose and table geometry.")
+    st.warning("Resolution checks cannot detect camera movement, tilt, rotation, crop, or zoom. Verify the station with a visible fixed reference after any disturbance and periodically per site policy.")
+    init_db()
+    with get_db_session() as session:
+        station_repo = StationRepository(session)
+        camera_repo = CameraRepository(session)
+        cameras = camera_repo.list(enabled_only=True)
+        with st.form("station_register"):
+            code = st.text_input("Station ID", key="station_code")
+            name = st.text_input("Station name", key="station_name")
+            camera_labels = {"No registered camera": None}
+            camera_labels.update({f"{c.name} ({c.source_type})": c.id for c in cameras})
+            camera_label = st.selectbox("Assign camera", list(camera_labels), key="station_camera")
+            source = st.text_input("Source identifier", help="Must exactly match the selected capture source ID in Measurement Studio (for example, OverheadCam:0 or 192.168.1.20:554). Do not enter private credentials.")
+            notes = st.text_area("Administrator notes")
+            if st.form_submit_button("Register / update station"):
+                try:
+                    station_repo.create_or_update(code, name, camera_labels[camera_label], source, notes)
+                    session.commit()
+                    st.success("Station saved.")
+                except RepositoryError as exc:
+                    st.error(exc.message)
+
+        stations = station_repo.list(active_only=True)
+        if not stations:
+            st.info("Register a station before calibrating its inspection area.")
+            return
+        station_map = {f"{s.station_code} — {s.name}": s for s in stations}
+        selected = st.selectbox("Station to calibrate", list(station_map), key="station_calibration_select")
+        station = station_map[selected]
+        frame = st.session_state.get("captured_bgr")
+        st.caption("Load/capture a frame in Measurement Studio, then return here to select its four inspection-plane corners in top-left, top-right, bottom-right, bottom-left order.")
+        if frame is None:
+            st.error("CALIBRATION REQUIRED — load a calibration image in Measurement Studio first.")
+            return
+        frame_signature = (st.session_state.get("source_name"), st.session_state.get("capture_timestamp"),
+                           int(frame.shape[1]), int(frame.shape[0]))
+        if st.session_state.get("station_calibration_frame_signature") != frame_signature:
+            st.session_state.station_calibration_corners_points = []
+            st.session_state.station_calibration_corners_last_click = None
+            st.session_state.station_calibration_frame_signature = frame_signature
+        st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), caption=f"Calibration frame · {frame.shape[1]} × {frame.shape[0]}", use_container_width=True)
+        points = collect_points(frame, "station_calibration_corners", 4, "Select the known rectangular inspection area corners in clockwise order, starting at top-left.")
+        c1, c2 = st.columns(2)
+        with c1:
+            width_cm = st.number_input("Inspection plane width (cm)", min_value=0.1, value=60.0)
+        with c2:
+            height_cm = st.number_input("Inspection plane height (cm)", min_value=0.1, value=80.0)
+        operator_notes = st.text_input("Calibration / reference details", placeholder="Known plate or grid ID; setup notes")
+        if not station.source_identifier:
+            st.warning("Add the exact capture source identifier to the station registration before activating a reusable profile.")
+        if st.button("Validate and activate profile", type="primary", disabled=len(points) != 4 or not station.source_identifier):
+            profile = calibrate_fixed_table(points, width_cm, height_cm,
+                camera_id=str(station.camera_id or station.station_code),
+                source=station.source_identifier or station.station_code,
+                image_size=(frame.shape[1], frame.shape[0]))
+            if not profile.valid:
+                st.error("Calibration rejected: " + " ".join(profile.validation_messages))
+            else:
+                payload = {
+                    "method": profile.method, "homography": profile.homography,
+                    "reference_points": profile.reference_points,
+                    "output_size": profile.output_size, "pixels_per_cm": profile.pixels_per_cm,
+                    "timestamp": profile.timestamp, "notes": profile.notes,
+                    "camera_geometry_warning": "Movement, crop, zoom and focus change are not inferred from resolution alone.",
+                }
+                saved = station_repo.save_calibration(station.id, station.camera_id,
+                    station.source_identifier or station.station_code, frame.shape[1], frame.shape[0],
+                    width_cm, height_cm, payload, "VALID", "Four-point homography passed geometric validation.", operator_notes)
+                session.commit()
+                st.success(f"Calibration profile v{saved.version} validated and activated. It applies only to this station's fixed camera pose and plane.")
+        profiles = (session.query(StationCalibrationProfile).filter_by(station_id=station.id)
+                    .order_by(StationCalibrationProfile.version.desc()).all())
+        if profiles:
+            st.subheader("Calibration history")
+            st.dataframe([{"Version": p.version, "Status": p.validation_status, "Active": p.active,
+                           "Camera ID": p.camera_id, "Frame": f"{p.frame_width}×{p.frame_height}",
+                           "Plane (cm)": f"{p.plane_width_cm:g}×{p.plane_height_cm:g}", "Created": p.created_at}
+                          for p in profiles], use_container_width=True, hide_index=True)
+            latest = profiles[0]
+            st.markdown(f"**Verify current profile v{latest.version}**")
+            st.caption("Compare a visible fixed reference to its verified dimensions. A failed verification disables this profile.")
+            with st.form(f"station_verify_{latest.id}"):
+                verified_by = st.text_input("Verified by *", key=f"verify_by_{latest.id}")
+                verify_result = st.selectbox("Verification result", ["PASS", "FAIL"], key=f"verify_result_{latest.id}")
+                verify_details = st.text_area("Reference ID and verification notes *", key=f"verify_details_{latest.id}")
+                if st.form_submit_button("Record verification"):
+                    try:
+                        station_repo.record_verification(latest.id, verify_result, verify_details, verified_by)
+                        session.commit()
+                        if verify_result == "FAIL":
+                            st.error("Verification failed. The profile was deactivated; use pixel-only inspection until recalibrated.")
+                        else:
+                            st.success("Verification event recorded. Profile remains active.")
+                    except RepositoryError as exc:
+                        st.error(exc.message)
 
 def render_overview() -> None:
     st.title("Size Inspection Dashboard")
@@ -937,6 +1043,14 @@ def render_accuracy_validation() -> None:
             lighting = c2.text_input("Lighting condition")
             camera = c3.text_input("Camera source / ID")
             calibration = c1.text_input("Calibration method")
+            profiles = (session.query(StationCalibrationProfile)
+                        .filter_by(active=True, validation_status="VALID")
+                        .order_by(StationCalibrationProfile.id.desc()).all())
+            profile_options = {"No saved station profile": None}
+            profile_options.update({f"{p.station.station_code} · v{p.version}": p.id for p in profiles})
+            profile_label = c2.selectbox("Station calibration profile", list(profile_options))
+            measurement_source = c3.selectbox("Measurement source", ["AUTO", "MANUAL"])
+            trial_group = c1.text_input("Repeated-capture group ID", help="Use one ID for repeated captures of the same object and dimension.")
             distance = c2.number_input("Camera distance (cm, optional)", min_value=0.0, value=0.0)
             angle = c3.number_input("Camera angle (degrees, optional)", value=0.0)
             resolution = c1.text_input("Resolution (e.g. 1920x1080)")
@@ -947,7 +1061,10 @@ def render_accuracy_validation() -> None:
                 actual_cm=actual, predicted_cm=predicted, lighting_condition=lighting or None,
                 camera_source=camera or None, calibration_method=calibration or None,
                 camera_distance_cm=distance or None, camera_angle_deg=angle,
-                resolution=resolution or None, landmark_method=method)
+                resolution=resolution or None, landmark_method=method,
+                measurement_source=measurement_source,
+                station_calibration_profile_id=profile_options[profile_label],
+                trial_group=trial_group.strip() or None)
             session.commit()
             st.success("Physical trial saved.")
         samples = AccuracyRepository(session).list()
@@ -956,14 +1073,18 @@ def render_accuracy_validation() -> None:
         st.caption("Collect at least 5 real objects at 3 repeated captures each. Do not use synthetic images as physical ground truth.")
         if samples:
             df = pd.DataFrame([{"Date": row.created_at, "Category": row.object_category, "Dimension": row.dimension_name,
-                "Actual cm": row.actual_cm, "Predicted cm": row.predicted_cm, "Absolute error cm": row.absolute_error_cm,
+                "Actual cm": row.actual_cm, "Predicted cm": row.predicted_cm, "Signed error cm": row.signed_error_cm,
+                "Absolute error cm": row.absolute_error_cm,
                 "Percentage error": row.percentage_error, "Lighting": row.lighting_condition,
                 "Camera": row.camera_source, "Calibration": row.calibration_method,
                 "Distance cm": row.camera_distance_cm, "Angle deg": row.camera_angle_deg,
-                "Resolution": row.resolution, "Landmark method": row.landmark_method} for row in samples])
+                "Resolution": row.resolution, "Landmark method": row.landmark_method,
+                "Measurement source": row.measurement_source, "Station profile ID": row.station_calibration_profile_id,
+                "Repeated-capture group": row.trial_group} for row in samples])
             st.dataframe(df, use_container_width=True, hide_index=True)
             st.metric("MAE (cm)", f"{summary['mae_cm']:.3f}")
             st.metric("Mean percentage error", f"{summary['mean_percentage_error']:.2f}%")
+            st.metric("Mean repeated-capture range", f"{summary['mean_repeat_range_cm']:.3f} cm" if summary["mean_repeat_range_cm"] is not None else "No repeated groups")
             st.download_button("Download accuracy trials CSV", df.to_csv(index=False), "accuracy_trials.csv", "text/csv")
             st.plotly_chart(px.scatter(df, x="Actual cm", y="Absolute error cm", color="Category", hover_data=["Dimension", "Camera", "Calibration"]), use_container_width=True)
         else:

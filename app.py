@@ -17,6 +17,7 @@ from ui.pages import (
     render_products,
     render_settings,
     render_standards,
+    render_station_setup,
 )
 from ui.studio import render_studio
 from ui.styles import inject_css
@@ -24,6 +25,7 @@ from ui.styles import inject_css
 PAGES = [
     "Overview",
     "Measurement Studio",
+    "Inspection Station Setup",
     "Product Catalog",
     "Product Standards",
     "Inspection History",
@@ -73,6 +75,8 @@ def main() -> None:
         render_overview()
     elif page == "Measurement Studio":
         render_studio()
+    elif page == "Inspection Station Setup":
+        render_station_setup()
     elif page == "Product Catalog":
         render_products()
     elif page == "Product Standards":

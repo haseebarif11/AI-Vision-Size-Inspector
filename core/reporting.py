@@ -159,10 +159,17 @@ def generate_inspection_pdf(
         ],
         [
             Paragraph("<b>Camera / Station:</b>", normal_style),
-            Paragraph(inspection.camera_id or "Station 1", normal_style),
+            Paragraph(inspection.camera_id or (inspection.station.station_code if getattr(inspection, "station", None) else "N/A"), normal_style),
             Paragraph("<b>Calibration:</b>", normal_style),
             Paragraph(
-                f"Method: {inspection.calibration_profile.method if inspection.calibration_profile else 'Uncalibrated'}",
+                "<br/>".join(filter(None, [
+                    f"Method: {inspection.calibration_profile.method}" if inspection.calibration_profile else None,
+                    (f"Station {inspection.station.station_code} · Profile v{inspection.station_calibration_profile.version}"
+                     if getattr(inspection, "station_calibration_profile", None) else None),
+                    (f"Source: {inspection.station_calibration_profile.source_identifier}"
+                     if getattr(inspection, "station_calibration_profile", None) else None),
+                    "Uncalibrated" if not inspection.calibration_profile and not getattr(inspection, "station_calibration_profile", None) else None,
+                ])),
                 normal_style,
             ),
         ],
@@ -330,6 +337,10 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
             "original_image_path",
             "annotated_image_path",
             "comments",
+            "station_code",
+            "station_calibration_profile_id",
+            "station_calibration_profile_version",
+            "calibration_method",
         ]
     )
 
@@ -361,6 +372,12 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
                 insp.original_image_path or "",
                 insp.annotated_image_path or "",
                 insp.comments or "",
+                insp.station.station_code if getattr(insp, "station", None) else "",
+                insp.station_calibration_profile_id or "",
+                insp.station_calibration_profile.version if getattr(insp, "station_calibration_profile", None) else "",
+                (insp.station_calibration_profile.calibration_data_json and "fixed_table"
+                 if getattr(insp, "station_calibration_profile", None) else
+                 (insp.calibration_profile.method if insp.calibration_profile else "")),
             ]
         )
 

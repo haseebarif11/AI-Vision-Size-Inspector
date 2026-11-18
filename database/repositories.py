@@ -13,6 +13,9 @@ from sqlalchemy.orm import Session, joinedload
 from database.models import (
     AccuracySample,
     CalibrationProfileRecord,
+    InspectionStation,
+    StationCalibrationProfile,
+    CalibrationVerificationEvent,
     CameraSource,
     Customer,
     Inspection,
@@ -705,6 +708,8 @@ class InspectionRepository:
         inspection_number: str | None = None,
         camera_id: str | None = None,
         calibration_id: int | None = None,
+        station_id: int | None = None,
+        station_calibration_profile_id: int | None = None,
         batch_number: str | None = None,
         production_order: str | None = None,
         work_order: str | None = None,
@@ -736,6 +741,11 @@ class InspectionRepository:
             calibration = self.session.get(CalibrationProfileRecord, calibration_id)
             if calibration is None or calibration.validation_status != "VALID":
                 raise RepositoryError("Inspection calibration reference must identify a saved, validated profile.", "invalid_calibration_reference")
+        if station_calibration_profile_id is not None:
+            station_profile = self.session.get(StationCalibrationProfile, station_calibration_profile_id)
+            if (station_profile is None or station_profile.validation_status != "VALID" or not station_profile.active
+                    or station_profile.station_id != station_id):
+                raise RepositoryError("Inspection station calibration reference is missing, inactive, or belongs to another station.", "invalid_station_calibration")
         if any(m.get("actual_cm") is None and str(m.get("status", "")).upper() in {"PASS", "FAIL"} for m in measurements):
             raise RepositoryError("A missing measurement cannot be marked PASS or FAIL.", "invalid_measurement_status")
 
@@ -745,6 +755,8 @@ class InspectionRepository:
             specification_id=specification_id,
             camera_id=camera_id,
             calibration_id=calibration_id,
+            station_id=station_id,
+            station_calibration_profile_id=station_calibration_profile_id,
             batch_number=batch_number.strip() if batch_number else None,
             production_order=production_order.strip() if production_order else None,
             work_order=work_order.strip() if work_order else None,
@@ -807,6 +819,8 @@ class InspectionRepository:
                 joinedload(Inspection.product_variant).joinedload(ProductVariant.product),
                 joinedload(Inspection.specification).joinedload(MeasurementSpecification.customer),
                 joinedload(Inspection.calibration_profile),
+                joinedload(Inspection.station),
+                joinedload(Inspection.station_calibration_profile),
                 joinedload(Inspection.measurements),
             )
             .filter(Inspection.id == inspection_id)
@@ -820,6 +834,8 @@ class InspectionRepository:
                 joinedload(Inspection.product_variant).joinedload(ProductVariant.product),
                 joinedload(Inspection.specification).joinedload(MeasurementSpecification.customer),
                 joinedload(Inspection.calibration_profile),
+                joinedload(Inspection.station),
+                joinedload(Inspection.station_calibration_profile),
                 joinedload(Inspection.measurements),
             )
             .filter(Inspection.inspection_number == inspection_number.strip())
@@ -850,6 +866,8 @@ class InspectionRepository:
                 joinedload(Inspection.product_variant).joinedload(ProductVariant.product),
                 joinedload(Inspection.specification).joinedload(MeasurementSpecification.customer),
                 joinedload(Inspection.calibration_profile),
+                joinedload(Inspection.station),
+                joinedload(Inspection.station_calibration_profile),
                 joinedload(Inspection.measurements),
             )
             .order_by(desc(Inspection.inspection_datetime))
@@ -1050,6 +1068,16 @@ class AccuracyRepository:
             raise RepositoryError("Accuracy sample requires positive finite actual and non-negative finite predicted measurements.", "invalid_accuracy_sample")
         values["actual_cm"] = actual
         values["predicted_cm"] = predicted
+        values["signed_error_cm"] = predicted - actual
+        source = str(values.get("measurement_source", "AUTO")).upper()
+        if source not in {"AUTO", "MANUAL"}:
+            raise RepositoryError("Accuracy measurement source must be AUTO or MANUAL.", "invalid_measurement_source")
+        values["measurement_source"] = source
+        profile_id = values.get("station_calibration_profile_id")
+        if profile_id is not None:
+            profile = self.session.get(StationCalibrationProfile, int(profile_id))
+            if profile is None:
+                raise RepositoryError("Accuracy trial calibration profile was not found.", "missing_calibration_profile")
         values["absolute_error_cm"] = abs(predicted - actual)
         values["percentage_error"] = abs(predicted - actual) / actual * 100.0
         row = AccuracySample(**values)
@@ -1063,12 +1091,19 @@ class AccuracyRepository:
     def summary(self) -> dict[str, float | int | None]:
         rows = self.list()
         if not rows:
-            return {"sample_count": 0, "mae_cm": None, "mean_percentage_error": None, "max_absolute_error_cm": None}
+            return {"sample_count": 0, "mae_cm": None, "mean_percentage_error": None, "max_absolute_error_cm": None, "repeated_group_count": 0, "mean_repeat_range_cm": None}
+        groups: dict[str, list[float]] = {}
+        for row in rows:
+            if row.trial_group:
+                groups.setdefault(row.trial_group, []).append(float(row.predicted_cm))
+        repeat_ranges = [max(values) - min(values) for values in groups.values() if len(values) > 1]
         return {
             "sample_count": len(rows),
             "mae_cm": sum(row.absolute_error_cm for row in rows) / len(rows),
             "mean_percentage_error": sum(row.percentage_error for row in rows) / len(rows),
             "max_absolute_error_cm": max(row.absolute_error_cm for row in rows),
+            "repeated_group_count": len(repeat_ranges),
+            "mean_repeat_range_cm": sum(repeat_ranges) / len(repeat_ranges) if repeat_ranges else None,
         }
 
 
@@ -1111,6 +1146,138 @@ class CalibrationRepository:
 
     def list(self) -> list[CalibrationProfileRecord]:
         return self.session.query(CalibrationProfileRecord).order_by(desc(CalibrationProfileRecord.id)).all()
+
+
+class StationRepository:
+    """Persistence helpers for fixed inspection stations and immutable profile versions."""
+
+    def __init__(self, session: Session):
+        self.session = session
+
+    def list(self, active_only: bool = False) -> list[InspectionStation]:
+        query = self.session.query(InspectionStation).order_by(InspectionStation.station_code)
+        if active_only:
+            query = query.filter(InspectionStation.active.is_(True))
+        return query.all()
+
+    def create_or_update(self, station_code: str, name: str, camera_id: int | None = None,
+                         source_identifier: str | None = None, notes: str | None = None) -> InspectionStation:
+        code = station_code.strip()
+        label = name.strip()
+        if not code or not label:
+            raise RepositoryError("Station code and name are required.", "invalid_station")
+        row = self.session.query(InspectionStation).filter_by(station_code=code).first()
+        if row is None:
+            row = InspectionStation(station_code=code, name=label)
+            self.session.add(row)
+        row.name, row.camera_id = label, camera_id
+        row.source_identifier, row.notes, row.active = source_identifier, notes, True
+        self.session.flush()
+        return row
+
+    def save_calibration(self, station_id: int, camera_id: int | None, source_identifier: str,
+                         frame_width: int, frame_height: int, plane_width_cm: float,
+                         plane_height_cm: float, calibration_data: dict[str, Any],
+                         validation_status: str, validation_notes: str = "",
+                         operator_notes: str = "") -> StationCalibrationProfile:
+        station = self.session.get(InspectionStation, station_id)
+        if station is None:
+            raise RepositoryError("Inspection station was not found.", "missing_station")
+        if (frame_width < 2 or frame_height < 2 or not math.isfinite(float(plane_width_cm))
+                or not math.isfinite(float(plane_height_cm)) or plane_width_cm <= 0 or plane_height_cm <= 0):
+            raise RepositoryError("Frame geometry and calibrated plane dimensions must be positive.", "invalid_calibration")
+        if station.camera_id != camera_id:
+            raise RepositoryError("Calibration camera must match the camera assigned to this station.", "station_camera_mismatch")
+        if (source_identifier or "") != (station.source_identifier or ""):
+            raise RepositoryError("Calibration source identifier must match the station's configured capture source.", "station_source_mismatch")
+        status = str(validation_status).upper()
+        if status not in {"VALID", "INVALID", "UNVERIFIED"}:
+            raise RepositoryError("Unsupported calibration validation status.", "invalid_calibration_status")
+        if status == "VALID":
+            if not str(source_identifier or "").strip():
+                raise RepositoryError("A reusable profile requires a capture source identifier.", "missing_source_identifier")
+            try:
+                payload = calibration_data
+                matrix = payload["homography"]
+                if len(matrix) != 3 or any(len(row) != 3 for row in matrix):
+                    raise ValueError
+                values = [[float(value) for value in row] for row in matrix]
+                if not all(math.isfinite(value) for row in values for value in row):
+                    raise ValueError
+                det = (values[0][0] * (values[1][1] * values[2][2] - values[1][2] * values[2][1])
+                       - values[0][1] * (values[1][0] * values[2][2] - values[1][2] * values[2][0])
+                       + values[0][2] * (values[1][0] * values[2][1] - values[1][1] * values[2][0]))
+                scale = float(payload["pixels_per_cm"])
+                output_size = payload["output_size"]
+                if not math.isfinite(scale) or scale <= 0 or len(output_size) != 2 or min(output_size) < 2 or abs(det) < 1e-12:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+                raise RepositoryError("A VALID profile requires a finite invertible homography and positive output geometry.", "invalid_calibration_data") from exc
+        latest_version = (self.session.query(func.max(StationCalibrationProfile.version))
+                          .filter(StationCalibrationProfile.station_id == station_id).scalar() or 0)
+        version = int(latest_version) + 1
+        if status == "VALID":
+            (self.session.query(StationCalibrationProfile)
+             .filter(StationCalibrationProfile.station_id == station_id)
+             .update({StationCalibrationProfile.active: False}, synchronize_session="fetch"))
+        profile = StationCalibrationProfile(
+            station_id=station_id, version=version, camera_id=camera_id,
+            source_identifier=source_identifier, frame_width=frame_width,
+            frame_height=frame_height, plane_width_cm=plane_width_cm,
+            plane_height_cm=plane_height_cm, calibration_data_json=json.dumps(calibration_data),
+            validation_status=status, validation_notes=validation_notes,
+            operator_notes=operator_notes, active=status == "VALID",
+        )
+        self.session.add(profile)
+        self.session.flush()
+        return profile
+
+    def active_calibration(self, station_id: int, frame_size: tuple[int, int] | None = None) -> StationCalibrationProfile | None:
+        row = (self.session.query(StationCalibrationProfile)
+               .filter_by(station_id=station_id, active=True, validation_status="VALID")
+               .order_by(desc(StationCalibrationProfile.version)).first())
+        if row is None or (frame_size and frame_size != (row.frame_width, row.frame_height)):
+            return None
+        try:
+            payload = json.loads(row.calibration_data_json)
+            matrix = payload.get("homography")
+            if matrix is None or len(matrix) != 3 or any(len(r) != 3 for r in matrix):
+                return None
+            values = [[float(value) for value in r] for r in matrix]
+            if not all(math.isfinite(value) for r in values for value in r):
+                return None
+            determinant = (values[0][0] * (values[1][1] * values[2][2] - values[1][2] * values[2][1])
+                           - values[0][1] * (values[1][0] * values[2][2] - values[1][2] * values[2][0])
+                           + values[0][2] * (values[1][0] * values[2][1] - values[1][1] * values[2][0]))
+            scale = float(payload["pixels_per_cm"])
+            if abs(determinant) < 1e-12 or not math.isfinite(scale) or scale <= 0:
+                return None
+            output_size = payload["output_size"]
+            if (not isinstance(output_size, (list, tuple)) or len(output_size) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, int) or v < 2 for v in output_size)):
+                return None
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
+            return None
+        return row
+
+    def record_verification(self, profile_id: int, result: str, details: str, verified_by: str = "") -> CalibrationVerificationEvent:
+        status = str(result).upper()
+        if status not in {"PASS", "FAIL"}:
+            raise RepositoryError("Calibration verification result must be PASS or FAIL.", "invalid_verification_result")
+        if not str(details or "").strip() or not str(verified_by or "").strip():
+            raise RepositoryError("Verification requires an operator name and reference/check details.", "incomplete_verification")
+        profile = self.session.get(StationCalibrationProfile, profile_id)
+        if profile is None:
+            raise RepositoryError("Calibration profile was not found.", "missing_calibration_profile")
+        event = CalibrationVerificationEvent(profile_id=profile_id, result=status,
+                                             details=details.strip() or None,
+                                             verified_by=verified_by.strip() or None)
+        self.session.add(event)
+        if status == "FAIL":
+            profile.active = False
+            profile.validation_status = "INVALID"
+        self.session.flush()
+        return event
 
 
 class CameraRepository:

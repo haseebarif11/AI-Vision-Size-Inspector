@@ -515,18 +515,26 @@ def test_uncalibrated_vision_inspection_cannot_produce_dimension_pass(db, monkey
     assert record.measurements[0].status == "UNAVAILABLE"
 
 
-def test_all_streamlit_navigation_pages_render_without_exceptions():
+def test_all_streamlit_navigation_pages_render_without_exceptions(tmp_path, monkeypatch):
     """Headless Streamlit UI smoke test; does not claim a visual browser test."""
+    # AppTest runs the actual app entry point, so isolate its default engine
+    # instead of letting init_db touch the operator's configured database.
+    engine = build_engine(f"sqlite:///{(tmp_path / 'all-pages.db').as_posix()}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
     app = AppTest.from_file("app.py").run(timeout=60)
     assert not app.exception
     for page in [
         "Product Catalog", "Product Standards", "Measurement Studio",
-        "Inspection History", "Analytics", "Accuracy Validation",
+        "Inspection Station Setup", "Inspection History", "Analytics", "Accuracy Validation",
         "Frigate Cameras", "Reference Shape", "Cuboid Volume Calculator", "Settings", "Overview",
     ]:
         navigation = next(widget for widget in app.radio if widget.label == "Navigate")
         app = navigation.set_value(page).run(timeout=60)
         assert not app.exception, f"Streamlit page {page!r} raised: {app.exception}"
+    engine.dispose()
 
 
 def test_product_variant_and_approved_standard_can_be_created_in_ui(tmp_path, monkeypatch):

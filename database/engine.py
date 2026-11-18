@@ -120,6 +120,14 @@ def init_db(engine: Engine | None = None) -> None:
             "source_type": "VARCHAR(32) NOT NULL DEFAULT 'unknown'",
             "captured_at": "DATETIME",
             "processing_seconds": "FLOAT",
+            "station_id": "INTEGER REFERENCES inspection_stations(id) ON DELETE SET NULL",
+            "station_calibration_profile_id": "INTEGER REFERENCES station_calibration_profiles(id) ON DELETE SET NULL",
+        },
+        "accuracy_samples": {
+            "signed_error_cm": "FLOAT",
+            "measurement_source": "VARCHAR(16) NOT NULL DEFAULT 'AUTO'",
+            "station_calibration_profile_id": "INTEGER REFERENCES station_calibration_profiles(id) ON DELETE SET NULL",
+            "trial_group": "VARCHAR(64)",
         },
     }
     inspector = sqlalchemy_inspect(eng)

@@ -32,27 +32,38 @@ python -m compileall .
 python scripts\generate_samples.py
 ```
 
-Synthetic tests compare rectangles, circles, a warped plane, persistence, tolerance decisions, exchange, reporting, and Day 3 integrations. They do not establish real-world accuracy. Follow `DAY1_VALIDATION.md` with a ruler before trusting a centimetre. Current test and integration evidence is in `TEST_RESULTS.md` and `DAY3_REQUIREMENT_COVERAGE.md`.
+Synthetic tests compare rectangles, circles, a warped plane, persistence, tolerance decisions, exchange, reporting, and integrations. They do not establish real-world accuracy. Follow the physical verification steps in the Accuracy Validation page before trusting centimetre results. Current test evidence and its limits are in `TEST_RESULTS.md`.
 
-Day 3 checks and evidence are in `TEST_RESULTS.md`, `DAY3_REQUIREMENT_COVERAGE.md`, and `FINAL_PROJECT_STATUS.md`. Physical accuracy sample records are empty until an operator enters real ruler/tape ground truth. Frigate and physical cameras were not live-tested in this environment.
+Physical accuracy records require real ruler/tape ground truth. Frigate and physical cameras have not been live-tested in this environment; see `FINAL_ACCEPTANCE_REPORT.md`.
 
-`AI Vision Size Inspector - Complete Project.zip` is the complete portable archive for Days 1–3. Its contents are listed in `PROJECT_FILES_MANIFEST.md`; the whole project status and test evidence are in `COMPLETE_PROJECT_REPORT.md`.
+`AI Vision Size Inspector - Complete Project.zip` is the portable project archive. The current acceptance verdict and evidence are in `FINAL_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`.
 
 ## Demonstration steps
 
 1. Start the app with `python -m streamlit run app.py`.
 2. In Product Catalog, create a product and size variant; in Product Standards, add required dimensions and approve the specification.
-3. In Measurement Studio, choose the object category, upload a supplied synthetic sample or capture an available camera frame, set/validate scale with a known reference, process the frame, and review the outline and measurements.
-4. Choose the approved variant standard, enter operator/batch details, and save. Review the PASS/FAIL/INCOMPLETE decision, annotation, inspection history and generated PDF.
-5. Open Analytics to filter stored records, or Accuracy Validation to enter actual tape/ruler ground truth. Keep synthetic captures separate from physical accuracy trials.
-6. Optionally configure Frigate using `FRIGATE_SETUP.md`; without it, the rest of the app works normally.
+3. For a fixed production station, register its camera under Settings, open Inspection Station Setup, load/capture a station image in Measurement Studio, define and validate the known inspection plane, and activate a calibration profile. Enter the exact capture source ID shown in Measurement Studio. The profile is reused only for that source and matching frame geometry.
+4. In Measurement Studio, select the station and load its matching profile. Resolution matching does not prove that the camera/table has not moved; require periodic physical reference verification.
+5. Choose the approved variant standard, enter operator/batch details, and save. Review the PASS/FAIL/INCOMPLETE decision, annotation, inspection history and generated PDF.
+6. Open Analytics to filter stored records, or Accuracy Validation to enter actual tape/ruler ground truth. Keep synthetic captures separate from physical accuracy trials.
+7. Optionally configure Frigate using `FRIGATE_SETUP.md`; without it, the rest of the app works normally.
+
+Station calibration and current verification limitations are documented in `FINAL_ACCEPTANCE_REPORT.md` and `TEST_RESULTS.md`. Physical accuracy remains unverified until trusted physical trials are recorded.
+
+### Fixed-station calibration notes
+
+Register the camera under Settings, then register the station in Inspection Station Setup. Set the source identifier to exactly match the camera/source ID shown in Measurement Studio. Capture the production frame, select the four corners of a known flat rectangular inspection plane in clockwise order, enter its verified physical dimensions, and activate the profile. In Measurement Studio, the profile loads only for the matching source and frame resolution. A source or resolution mismatch clears calibrated measurements and leaves pixel-only processing available.
+
+Resolution and source matching cannot detect a moved or tilted camera, changed zoom/focus/crop, or a moved table. Verify a visible fixed reference after any disturbance and periodically under site policy. A failed check deactivates the profile. The optional chessboard grid uses configured inner-intersection counts and independently known spacing; ambiguous detection or excessive fit residual is rejected. Existing manual two-point and rectangle paths remain available. ArUco PDF printing/verified marker registry, lens correction, and true 3D measurement are not implemented.
+
+For physical validation, use a rigid flat object with independently verified dimensions. Validate a second reference at multiple positions and orientations, then record repeated captures in Accuracy Validation. The page records signed/absolute/percentage error and repeat range; synthetic tests do not establish physical accuracy.
 
 For repeatable software timing on the supplied synthetic rectangle, run `python scripts\\benchmark_pipeline.py --iterations 20`. This reports local CPU pipeline timings only, not camera latency or physical accuracy.
 
 ## How a measurement is produced
 
 1. Capture is separate from processing. Upload PNG/JPEG, take a browser snapshot, grab one webcam frame, pick a local-video frame, or capture/preview a private-network camera snapshot.
-2. Calibrate with a two-point length, a known rectangle, a saved fixed-table profile, or an ArUco marker (`DICT_4X4_50`) when this OpenCV build includes the detector.
+2. Calibrate with a two-point length, a known rectangle, the registered fixed-station profile, an optional detected chessboard grid, or an ArUco marker (`DICT_4X4_50`) when this OpenCV build includes the detector. Station profiles load only when capture source ID and frame geometry match.
 3. Process the stored frame. A valid homography rectifies the plane first. An invalid calibration is refused and centimetres stay hidden.
 4. Review the contour, mask, rotated box, and labels, then download the annotated PNG.
 
@@ -75,8 +86,8 @@ Automatic garment landmarks are used only when the silhouette supports them. Che
 | `data/references/` | Product-variant reference silhouettes uploaded by an operator |
 | `data/output/_spec_extract.txt` | Extracted text of the source sizing-app requirements |
 | `FRIGATE_SETUP.md` | Optional Frigate and go2rtc setup |
-| `DAY3_REPORT.md` | Day 3 work, verification, preservation and limitations |
-| `DAY3_REQUIREMENT_COVERAGE.md` | Requirement-by-requirement Day 3 evidence and limits |
+| `FINAL_ACCEPTANCE_REPORT.md` | Consolidated requirement coverage, acceptance verdict, and known limitations |
+| `TEST_RESULTS.md` | Current and historical software test evidence |
 
 ## Day 2 should keep
 

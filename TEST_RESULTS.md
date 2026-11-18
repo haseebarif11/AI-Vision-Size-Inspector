@@ -1,4 +1,18 @@
-# Day 3 test results
+# Current station/grid implementation verification — 2026-11-18
+
+The Day 3 results below are historical evidence from the earlier project state and do not verify today's changes. Current Python commands are blocked because the configured Windows Store Python executable fails process creation with `EACCES`; `py` and a project `.venv` are absent.
+
+- `python -m pip install -r requirements.txt` — **NOT RUN** (launcher unavailable).
+- `python -m pytest -q` — **NOT RUN** (launcher unavailable).
+- `python -m compileall app.py config core database ui tests` — **NOT RUN** (launcher unavailable).
+- `python -m streamlit run app.py` — **NOT RUN** (launcher unavailable).
+- Added `tests/test_station_calibration.py` for isolated profile persistence/reload, profile versioning, resolution mismatch, corrupted transform rejection, physical-accuracy profile/source/repeat-range persistence, failed verification deactivation, synthetic chessboard calibration/rectification, and blank-grid rejection. **Not executed.**
+- Existing all-page AppTest was changed to use a temporary SQLite database and now includes Inspection Station Setup; it was **not executed**.
+- `git diff --check` — passed after current edits (only Git LF/CRLF working-copy notices).
+- Replacement ZIP — rebuilt after final implementation changes and enumerated; acceptance report included; superseded report excluded.
+- Operational database restored to its recorded SHA-256 `be17f7dd2e191dcb41d2c7410dd628240e10f6a58940ee81091cbae9b116ef0b`; no migration verification was performed.
+
+# Historical Day 3 test results
 
 ## Verification commands
 
@@ -35,7 +49,7 @@ This is CPU pipeline timing for that synthetic image only. It says nothing about
 
 ## Original PDF review
 
-`Sizing app.pdf` is 164,599 bytes and has 13 physical pages; rendered page images were reviewed, with page 13 blank. The source has 14 numbered sections. See `DAY3_REQUIREMENT_COVERAGE.md` for status/evidence for each section.
+The earlier Day 3 report recorded a 13-page source-PDF review and a 14-section count. That PDF was not present for this implementation pass, so its detailed requirement mapping could not be rechecked. See the provisional coverage table in `FINAL_ACCEPTANCE_REPORT.md`.
 
 ## Operational SQLite preservation
 
@@ -64,3 +78,17 @@ Final SQLite SHA-256: `be17f7dd2e191dcb41d2c7410dd628240e10f6a58940ee81091cbae9b
 - Live Frigate API, go2rtc restream, Docker Compose startup, direct RTSP/HTTP camera hardware/codec behavior.
 - Browser screenshot, responsive layout, cross-browser behavior, or Streamlit HTTP health (sandbox socket restriction).
 - True 3D/depth measurement, model-based garment keypoints, universal shape-defect recognition, supplier attribution, or process-capability statistics.
+# Station calibration implementation pass — 2026-11-18
+
+## Commands attempted
+
+| Command | Result |
+|---|---|
+| `python -m pip install -r requirements.txt` | NOT RUN: Windows Store `python.exe` launcher could not start. |
+| `python -m pytest -q` | NOT RUN: no test result was produced; runtime is unavailable. |
+| `python -m compileall app.py config core database ui tests` | NOT RUN: Python launcher could not start. |
+| `python -m streamlit run app.py` | NOT RUN: Python launcher could not start. |
+
+The project has no `.venv`; `py` is not installed. No AppTest, software end-to-end, migration, accuracy, performance, camera, or Frigate verification is claimed for this pass. The previous test records below describe prior work only and do not verify the newly added station workflow.
+
+See `FINAL_ACCEPTANCE_REPORT.md` for scope, acceptance verdict, and limits.

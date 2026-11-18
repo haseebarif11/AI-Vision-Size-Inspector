@@ -208,6 +208,87 @@ def calibrate_fixed_table(
     )
 
 
+def calibrate_grid(
+    image: np.ndarray,
+    grid_columns: int,
+    grid_rows: int,
+    spacing_cm: float,
+    *,
+    camera_id: str | None = None,
+    source: str = "calibration-grid",
+    max_residual_px: float = 2.0,
+) -> CalibrationProfile:
+    """Calibrate a flat plane from a detected inner-corner chessboard grid.
+
+    The configured rows and columns are inner intersections, not printed
+    squares. All detected correspondences contribute to the homography and
+    their residual is checked before centimetres are enabled.
+    """
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        raise VisionError("There is no image to search for a calibration grid.", "empty_image")
+    size = (int(image.shape[1]), int(image.shape[0]))
+    method = "grid"
+    invalid = lambda message: _profile(
+        method=method, valid=False, pixels_per_cm=None, homography=None,
+        output_size=None, reference_width_cm=None, reference_height_cm=None,
+        reference_length_cm=None, reference_points=[], camera_id=camera_id,
+        source=source, messages=[message], image_width=size[0], image_height=size[1],
+        perspective_corrected=False, timestamp=None, notes="Grid calibration rejected.",
+    )
+    if isinstance(grid_columns, bool) or isinstance(grid_rows, bool) or grid_columns < 2 or grid_rows < 2:
+        return invalid("A usable grid needs at least 2 inner intersections in each direction.")
+    spacing = _positive("Grid spacing", spacing_cm, [])
+    if spacing is None or not math.isfinite(float(max_residual_px)) or max_residual_px <= 0:
+        return invalid("Grid spacing and residual threshold must be positive finite values.")
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    pattern = (int(grid_columns), int(grid_rows))
+    flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+    found, corners = cv2.findChessboardCorners(gray, pattern, flags)
+    if not found or corners is None or len(corners) != grid_columns * grid_rows:
+        return invalid(f"Could not unambiguously detect all {grid_columns * grid_rows} configured grid intersections.")
+    refined = cv2.cornerSubPix(
+        gray, corners.astype(np.float32), (5, 5), (-1, -1),
+        (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001),
+    ).reshape(-1, 2)
+    rows, cols = np.mgrid[0:grid_rows, 0:grid_columns]
+    horizontal = np.linalg.norm(np.diff(refined.reshape(grid_rows, grid_columns, 2), axis=1), axis=2)
+    vertical = np.linalg.norm(np.diff(refined.reshape(grid_rows, grid_columns, 2), axis=0), axis=2)
+    observed_spacing = float(np.median(np.concatenate([horizontal.ravel(), vertical.ravel()])))
+    if not math.isfinite(observed_spacing) or observed_spacing < 2:
+        return invalid("Detected grid spacing is too small or degenerate for a stable calibration.")
+    ppc = observed_spacing / float(spacing)
+    out_w = int(round((grid_columns - 1) * float(spacing) * ppc)) + 1
+    out_h = int(round((grid_rows - 1) * float(spacing) * ppc)) + 1
+    scale = min(1.0, MAX_RECTIFIED_EDGE / float(max(out_w, out_h)))
+    ppc *= scale
+    out_w = int(round((grid_columns - 1) * float(spacing) * ppc)) + 1
+    out_h = int(round((grid_rows - 1) * float(spacing) * ppc)) + 1
+    dst = np.column_stack((cols.ravel() * float(spacing) * ppc,
+                           rows.ravel() * float(spacing) * ppc)).astype(np.float32)
+    homography, inliers = cv2.findHomography(refined.astype(np.float32), dst, method=0)
+    src = refined.astype(np.float32)
+    if homography is None or inliers is None or not _homography_ok(homography, src, dst):
+        return invalid("Grid correspondences do not define a stable planar transform.")
+    mapped = cv2.perspectiveTransform(src.reshape(-1, 1, 2), homography).reshape(-1, 2)
+    errors = np.linalg.norm(mapped - dst, axis=1)
+    residual = float(np.sqrt(np.mean(errors ** 2)))
+    if not math.isfinite(residual) or residual > float(max_residual_px):
+        return invalid(f"Grid transform residual {residual:.3f} px exceeds the configured {max_residual_px:.3f} px limit.")
+    border = np.array([refined[0], refined[grid_columns - 1], refined[-1], refined[-grid_columns]], dtype=np.float32)
+    width_cm = (grid_columns - 1) * float(spacing)
+    height_cm = (grid_rows - 1) * float(spacing)
+    return _profile(
+        method=method, valid=True, pixels_per_cm=float(ppc),
+        homography=homography.astype(float).tolist(), output_size=(out_w, out_h),
+        reference_width_cm=width_cm, reference_height_cm=height_cm,
+        reference_length_cm=None, reference_points=[(float(p[0]), float(p[1])) for p in border],
+        camera_id=camera_id, source=source,
+        messages=[f"Detected {len(refined)} grid intersections; RMS correspondence residual {residual:.3f} px."],
+        image_width=size[0], image_height=size[1], perspective_corrected=True,
+        timestamp=None, notes=f"Chessboard grid {grid_columns}×{grid_rows} inner intersections at {spacing:g} cm spacing; RMS residual {residual:.3f} px.",
+    )
+
+
 def aruco_available() -> bool:
     return hasattr(cv2, "aruco")
 

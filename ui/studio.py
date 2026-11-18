@@ -14,7 +14,7 @@ import streamlit as st
 
 from config.settings import PROJECT_ROOT
 from core.annotation import AnnotationOptions, annotate
-from core.calibration import aruco_available, calibrate_aruco, calibrate_fixed_table, calibrate_rectangle, calibrate_two_point
+from core.calibration import aruco_available, calibrate_aruco, calibrate_fixed_table, calibrate_grid, calibrate_rectangle, calibrate_two_point
 from core.camera import capture_remote_stream_frame, capture_webcam_frame, read_video_frame, validate_remote_stream_url, video_properties
 from core.decision_engine import COMPLIANCE_SCORE_DEFINITION, evaluate_inspection, match_dimension_key
 from core.errors import VisionError
@@ -31,7 +31,9 @@ from database.repositories import (
     ProductRepository,
     ProductVariantRepository,
     SpecificationRepository,
+    StationRepository,
 )
+from database.models import StationCalibrationProfile
 from ui.components import collect_points, format_measurement, guard, measurement_table, show_bgr
 from ui.styles import banner
 
@@ -219,11 +221,12 @@ def _calibrate_tab() -> None:
     if image is None:
         st.info("Capture a frame first. Calibration points are placed on that photograph.")
         return
+    _load_station_profile(image)
     settings = st.session_state.settings
     camera_id = st.session_state.get("camera_id") or settings.camera_name
     method = st.radio(
         "Method",
-        ["Two-point reference", "Known rectangle", "Fixed table", "ArUco marker"],
+        ["Two-point reference", "Known rectangle", "Fixed table", "Calibration grid", "ArUco marker"],
         horizontal=True,
     )
     size = (int(image.shape[1]), int(image.shape[0]))
@@ -260,6 +263,15 @@ def _calibrate_tab() -> None:
                 builder = calibrate_fixed_table if method == "Fixed table" else calibrate_rectangle
                 profile = builder(points, float(width), float(height), camera_id=camera_id, image_size=size)
                 _apply_profile(profile, save_fixed=method == "Fixed table")
+    elif method == "Calibration grid":
+        st.caption("Use a printed chessboard grid lying flat on the inspection plane. Rows and columns are inner intersections; grid spacing must be independently known.")
+        grid_columns = st.number_input("Inner grid columns", min_value=2, max_value=40, value=8, step=1)
+        grid_rows = st.number_input("Inner grid rows", min_value=2, max_value=40, value=6, step=1)
+        spacing = st.number_input("Grid intersection spacing (cm)", min_value=0.1, value=2.0, step=0.1)
+        if st.button("Detect and validate grid", type="primary"):
+            profile = guard(lambda: calibrate_grid(image, int(grid_columns), int(grid_rows), float(spacing), camera_id=camera_id))
+            if profile is not None:
+                _apply_profile(profile, save_fixed=False)
     else:
         if not aruco_available():
             st.warning("This OpenCV build has no ArUco detector. Use another calibration method.")
@@ -285,6 +297,85 @@ def _calibrate_tab() -> None:
         st.session_state.working_bgr = None
         st.success("Calibration cleared. The next process will stay in pixels.")
     _show_active_calibration()
+
+
+def _load_station_profile(image) -> None:
+    """Offer a persisted fixed-station calibration and validate it against the loaded frame."""
+    from core.measurement_models import CalibrationProfile
+    width, height = int(image.shape[1]), int(image.shape[0])
+    with get_db_session() as session:
+        repo = StationRepository(session)
+        stations = repo.list(active_only=True)
+        if not stations:
+            if st.session_state.get("station_id") is not None:
+                st.session_state.calibration = None
+                st.session_state.station_id = None
+                st.session_state.station_calibration_profile_id = None
+                st.session_state.inspection = None
+                st.session_state.working_bgr = None
+            st.info("No registered station profile is available. Use Inspection Station Setup to create one; manual calibration remains available below.")
+            return
+        options = {f"{s.station_code} — {s.name}": s for s in stations}
+        selected_label = st.selectbox("Inspection station", list(options), key="studio_station")
+        station = options[selected_label]
+        frame_source_id = st.session_state.get("camera_id")
+        if not station.source_identifier or frame_source_id != station.source_identifier:
+            st.session_state.calibration = None
+            st.session_state.station_id = station.id
+            st.session_state.station_calibration_profile_id = None
+            st.session_state.inspection = None
+            st.session_state.working_bgr = None
+            st.error(
+                "CALIBRATION REQUIRED — captured frame source does not match this station's configured source identifier. "
+                f"Expected {station.source_identifier or '(not configured)'!r}; received {frame_source_id or '(unknown)'!r}. "
+                "Use the assigned camera/source or continue with pixel-only inspection."
+            )
+            return
+        profile = repo.active_calibration(station.id, (width, height))
+        if profile is None:
+            st.session_state.calibration = None
+            st.session_state.station_id = station.id
+            st.session_state.station_calibration_profile_id = None
+            st.session_state.inspection = None
+            st.session_state.working_bgr = None
+            st.error("CALIBRATION REQUIRED — no valid active profile matches this station and frame resolution. Pixel-only inspection remains available.")
+            return
+        try:
+            payload = json.loads(profile.calibration_data_json)
+            matrix = payload.get("homography")
+            if not isinstance(matrix, list) or len(matrix) != 3 or any(not isinstance(row, list) or len(row) != 3 for row in matrix):
+                raise ValueError("missing or malformed homography")
+            import numpy as np
+            array = np.asarray(matrix, dtype=float)
+            if not np.isfinite(array).all() or abs(float(np.linalg.det(array))) < 1e-12:
+                raise ValueError("non-finite or singular homography")
+            output_size = payload["output_size"]
+            if (not isinstance(output_size, (list, tuple)) or len(output_size) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, int) or v < 2 for v in output_size)):
+                raise ValueError("invalid rectified image dimensions")
+            calibration = CalibrationProfile(
+                method="fixed_table", valid=True, pixels_per_cm=float(payload["pixels_per_cm"]),
+                homography=array.tolist(), output_size=tuple(output_size),
+                reference_width_cm=float(profile.plane_width_cm), reference_height_cm=float(profile.plane_height_cm),
+                reference_length_cm=None, reference_points=[tuple(p) for p in payload["reference_points"]],
+                camera_id=str(profile.camera_id or station.station_code), source=profile.source_identifier or station.station_code,
+                validation_messages=["Persisted station profile reused. Resolution matches; camera pose still requires station verification."],
+                image_width=width, image_height=height, perspective_corrected=True,
+                timestamp=payload.get("timestamp") or profile.created_at.isoformat(),
+                notes=f"Station {station.station_code}, profile v{profile.version}.",
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            st.session_state.calibration = None
+            st.session_state.station_id = station.id
+            st.session_state.station_calibration_profile_id = None
+            st.session_state.inspection = None
+            st.session_state.working_bgr = None
+            st.error(f"CALIBRATION REQUIRED — saved profile failed integrity validation ({exc}). Pixel-only inspection remains available.")
+            return
+        st.caption(f"Active fixed profile v{profile.version} · VALID · camera {profile.camera_id or 'unassigned'} · matching frame {width}×{height}. Movement is not detectable from resolution alone.")
+        st.session_state.calibration = calibration
+        st.session_state.station_id = station.id
+        st.session_state.station_calibration_profile_id = profile.id
 
 
 def _segment_tab() -> None:
@@ -601,6 +692,8 @@ def _quality_inspection_tab() -> None:
                     operator_name=operator,
                     source_name=st.session_state.get("source_name") or "frame",
                     camera_id=st.session_state.get("camera_id"),
+                    station_id=st.session_state.get("station_id"),
+                    station_calibration_profile_id=st.session_state.get("station_calibration_profile_id"),
                     batch_number=batch or None,
                     production_order=production_order or None,
                     work_order=work_order or None,
@@ -692,6 +785,10 @@ def _store_frame(image, source_name: str, camera_id: str) -> None:
     st.session_state.captured_bgr = image
     st.session_state.source_name = source_name
     st.session_state.camera_id = camera_id
+    for point_key in ("two_point_points", "rectangle_points", "station_calibration_corners_points"):
+        st.session_state[point_key] = []
+    for click_key in ("two_point_last_click", "rectangle_last_click", "station_calibration_corners_last_click"):
+        st.session_state[click_key] = None
     st.session_state.capture_timestamp = datetime.now(timezone.utc).timestamp()
     if source_name.startswith("sample") or "synthetic" in source_name:
         st.session_state.capture_source_type = "synthetic"

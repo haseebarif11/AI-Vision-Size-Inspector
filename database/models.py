@@ -205,6 +205,65 @@ class CameraSource(Base):
         return f"<CameraSource(id={self.id}, name='{self.name}', type='{self.source_type}')>"
 
 
+class InspectionStation(Base):
+    """Fixed inspection area and its assigned image source."""
+
+    __tablename__ = "inspection_stations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    station_code = Column(String(64), unique=True, nullable=False, index=True)
+    name = Column(String(128), nullable=False)
+    camera_id = Column(Integer, ForeignKey("camera_sources.id", ondelete="SET NULL"), nullable=True)
+    source_identifier = Column(String(256), nullable=True)
+    notes = Column(Text, nullable=True)
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    camera = relationship("CameraSource")
+    calibrations = relationship("StationCalibrationProfile", back_populates="station", cascade="all, delete-orphan")
+
+
+class StationCalibrationProfile(Base):
+    """Immutable station calibration version; payload contains geometry and validation evidence."""
+
+    __tablename__ = "station_calibration_profiles"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    station_id = Column(Integer, ForeignKey("inspection_stations.id", ondelete="CASCADE"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    camera_id = Column(Integer, ForeignKey("camera_sources.id", ondelete="SET NULL"), nullable=True)
+    source_identifier = Column(String(256), nullable=True)
+    frame_width = Column(Integer, nullable=False)
+    frame_height = Column(Integer, nullable=False)
+    plane_width_cm = Column(Float, nullable=False)
+    plane_height_cm = Column(Float, nullable=False)
+    calibration_data_json = Column(Text, nullable=False)
+    validation_status = Column(String(32), nullable=False)
+    validation_notes = Column(Text, nullable=True)
+    operator_notes = Column(Text, nullable=True)
+    active = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    station = relationship("InspectionStation", back_populates="calibrations")
+    camera = relationship("CameraSource")
+    __table_args__ = (UniqueConstraint("station_id", "version", name="uq_station_calibration_version"),)
+
+
+class CalibrationVerificationEvent(Base):
+    """Append-only operator verification event for a station profile."""
+
+    __tablename__ = "calibration_verification_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    profile_id = Column(Integer, ForeignKey("station_calibration_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    result = Column(String(32), nullable=False)
+    details = Column(Text, nullable=True)
+    verified_by = Column(String(128), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    profile = relationship("StationCalibrationProfile")
+
+
 class Inspection(Base):
     """Complete inspection execution event."""
 
@@ -216,6 +275,8 @@ class Inspection(Base):
     specification_id = Column(Integer, ForeignKey("measurement_specifications.id", ondelete="RESTRICT"), nullable=False, index=True)
     camera_id = Column(String(64), nullable=True)
     calibration_id = Column(Integer, ForeignKey("calibration_profiles.id", ondelete="SET NULL"), nullable=True)
+    station_id = Column(Integer, ForeignKey("inspection_stations.id", ondelete="SET NULL"), nullable=True, index=True)
+    station_calibration_profile_id = Column(Integer, ForeignKey("station_calibration_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
     batch_number = Column(String(64), nullable=True, index=True)
     production_order = Column(String(64), nullable=True)
     work_order = Column(String(64), nullable=True)
@@ -236,6 +297,8 @@ class Inspection(Base):
     product_variant = relationship("ProductVariant", back_populates="inspections")
     specification = relationship("MeasurementSpecification", back_populates="inspections")
     calibration_profile = relationship("CalibrationProfileRecord", back_populates="inspections")
+    station = relationship("InspectionStation")
+    station_calibration_profile = relationship("StationCalibrationProfile")
     measurements = relationship(
         "InspectionMeasurement",
         back_populates="inspection",
@@ -285,6 +348,7 @@ class AccuracySample(Base):
     dimension_name = Column(String(64), nullable=False)
     actual_cm = Column(Float, nullable=False)
     predicted_cm = Column(Float, nullable=False)
+    signed_error_cm = Column(Float, nullable=True)
     absolute_error_cm = Column(Float, nullable=False)
     percentage_error = Column(Float, nullable=False)
     lighting_condition = Column(String(64), nullable=True)
@@ -294,6 +358,9 @@ class AccuracySample(Base):
     camera_angle_deg = Column(Float, nullable=True)
     resolution = Column(String(32), nullable=True)
     landmark_method = Column(String(32), nullable=True)
+    measurement_source = Column(String(16), nullable=False, default="AUTO")
+    station_calibration_profile_id = Column(Integer, ForeignKey("station_calibration_profiles.id", ondelete="SET NULL"), nullable=True)
+    trial_group = Column(String(64), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
