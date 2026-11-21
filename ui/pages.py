@@ -351,7 +351,7 @@ def render_products() -> None:
             with col_cat:
                 cat_filter = st.selectbox(
                     "Category",
-                    ["all", "sportswear", "garment", "packaging", "manufacturing", "agriculture", "custom"],
+                    ["all", "sportswear", "garment", "shirt", "trouser", "packaging", "manufacturing", "agriculture", "custom"],
                 )
             with col_act:
                 active_only = st.checkbox("Active items only", value=True)
@@ -385,7 +385,7 @@ def render_products() -> None:
                             st.markdown(f"**Edit Product Details · {p.item_code}**")
                             with st.form(f"edit_prod_form_{p.id}"):
                                 edit_name = st.text_input("Product Name", value=p.product_name)
-                                cat_choices = ["sportswear", "garment", "packaging", "manufacturing", "agriculture", "custom"]
+                                cat_choices = ["sportswear", "garment", "shirt", "trouser", "packaging", "manufacturing", "agriculture", "custom"]
                                 cat_idx = cat_choices.index(p.category) if p.category in cat_choices else 0
                                 edit_cat = st.selectbox("Category", cat_choices, index=cat_idx)
                                 edit_desc = st.text_area("Description", value=p.description or "")
@@ -416,7 +416,7 @@ def render_products() -> None:
                 product_name = st.text_input("Product Name * (e.g., Performance Sportswear Jersey)")
                 category = st.selectbox(
                     "Category *",
-                    ["sportswear", "garment", "packaging", "manufacturing", "agriculture", "custom"],
+                    ["sportswear", "garment", "shirt", "trouser", "packaging", "manufacturing", "agriculture", "custom"],
                 )
                 description = st.text_area("Product Description")
                 submitted = st.form_submit_button("Create Product", type="primary")
@@ -543,7 +543,7 @@ def render_standards() -> None:
         # ---------------- TAB 1: Specifications Viewer ----------------
         with tab_specs:
             status_filter = st.selectbox("Status", ["all", "APPROVED", "DRAFT", "ARCHIVED"], key="spec_stat_filter")
-            specs = spec_repo.list(status=status_filter)
+            specs = spec_repo.list(status=status_filter, include_garment_charts=False)
 
             if not specs:
                 st.info("No specifications found for the selected status.")
@@ -734,7 +734,7 @@ def render_standards() -> None:
 
             with col_exp:
                 st.markdown("#### Export Specification")
-                all_specs = spec_repo.list()
+                all_specs = spec_repo.list(include_garment_charts=False)
                 if all_specs:
                     exp_spec_map = {f"{s.standard_name} Rev {s.revision} ({s.product_variant.SKU})": s.id for s in all_specs}
                     to_exp_label = st.selectbox("Choose Specification", list(exp_spec_map.keys()), key="io_exp_select")
@@ -902,13 +902,16 @@ def render_history() -> None:
         # Table Listing
         table_rows = []
         for insp in inspections:
+            garment = insp.garment_evidence
             table_rows.append(
                 {
                     "ID": insp.id,
                     "Inspection #": insp.inspection_number,
                     "Date / Time (UTC)": insp.inspection_datetime.strftime("%Y-%m-%d %H:%M"),
                     "Product": insp.product_variant.product.product_name,
-                    "Size": insp.product_variant.size,
+                    "Size": garment.declared_size if garment else insp.product_variant.size,
+                    "Garment": garment.category if garment else "",
+                    "Suggested size": garment.suggested_size if garment else "",
                     "SKU": insp.product_variant.SKU,
                     "Result": insp.overall_status,
                     "Score (%)": f"{insp.compliance_score:.1f}%" if insp.compliance_score is not None else "N/A",
@@ -942,6 +945,18 @@ def render_history() -> None:
             m_c2.metric("Date", insp_record.inspection_datetime.strftime("%Y-%m-%d %H:%M"))
             m_c3.metric("Operator", insp_record.operator_name)
             m_c4.metric("Batch", insp_record.batch_number or "N/A")
+            garment = insp_record.garment_evidence
+            if garment:
+                snapshot = garment.snapshot
+                chart = snapshot["chart"]
+                st.write(f"{garment.category} · Declared {garment.declared_size} · "
+                         f"Suggested {garment.suggested_size or '—'} · {garment.match_status}")
+                st.caption(f"Chart #{garment.chart_id} · {chart['code']} v{chart['version']} · "
+                           f"{chart['protocol_version']} · {snapshot['calibration_verification']}")
+                for reason in snapshot["decision_reasons"]:
+                    st.write(reason)
+                with st.expander("Garment protocol, landmarks and corrections"):
+                    st.json(snapshot, expanded=1)
 
             # Standard vs Actual Measurement Table
             st.markdown("#### Standard vs. Actual Dimensions")
@@ -1057,6 +1072,9 @@ def render_analytics() -> None:
         if filtered_records:
             csv_data = export_inspections_to_csv(filtered_records)
             st.download_button("Export selected-date inspections CSV", csv_data, "inspections.csv", "text/csv", key="analytics_csv")
+
+        from ui.garment import render_garment_analytics
+        render_garment_analytics(session, start_dt, end_dt)
 
         st.divider()
 
@@ -1196,6 +1214,8 @@ def render_reference_shape() -> None:
 
 
 def render_frigate_setup() -> None:
+    from ui.studio import store_captured_frame
+
     st.title("Frigate Camera Integration")
     settings = FrigateSettings.from_env()
     if settings is None:
@@ -1224,23 +1244,15 @@ def render_frigate_setup() -> None:
             if c1.button("Fetch still frame", key="frigate_snapshot"):
                 frame = client.still_frame(camera_id)
                 settings = st.session_state.settings
-                st.session_state.captured_bgr = validate_image(frame.image_bgr, min_edge=settings.min_edge, max_edge=settings.max_edge)
-                st.session_state.source_name = f"frigate:{camera_id}"
-                st.session_state.camera_id = camera_id
-                st.session_state.capture_source_type = frame.source_type
-                st.session_state.calibration_source_type = frame.source_type
-                st.session_state.capture_timestamp = frame.captured_at
+                image = validate_image(frame.image_bgr, min_edge=settings.min_edge, max_edge=settings.max_edge)
+                store_captured_frame(image, f"frigate:{camera_id}", camera_id, frame.source_type, captured_at=frame.captured_at)
                 st.success("Still frame loaded into the shared measurement pipeline. Frigate detection metadata is not used as physical size.")
                 st.image(frame.image_bgr, channels="BGR", caption=f"Frigate snapshot · {camera_id}")
             if c2.button("Read go2rtc restream frame", key="frigate_restream"):
                 frame = client.read_restream_frame(camera_id)
                 settings = st.session_state.settings
-                st.session_state.captured_bgr = validate_image(frame.image_bgr, min_edge=settings.min_edge, max_edge=settings.max_edge)
-                st.session_state.source_name = f"frigate:{camera_id}"
-                st.session_state.camera_id = camera_id
-                st.session_state.capture_source_type = frame.source_type
-                st.session_state.calibration_source_type = frame.source_type
-                st.session_state.capture_timestamp = frame.captured_at
+                image = validate_image(frame.image_bgr, min_edge=settings.min_edge, max_edge=settings.max_edge)
+                store_captured_frame(image, f"frigate:{camera_id}", camera_id, frame.source_type, captured_at=frame.captured_at)
                 st.success("Restream frame loaded into the shared measurement pipeline.")
                 st.image(frame.image_bgr, channels="BGR", caption=f"go2rtc restream · {camera_id}")
         except FrigateError as exc:

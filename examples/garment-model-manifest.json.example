@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "instances": {
+    "path": "local/approved-garment-instances.onnx",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "version": "replace-with-validated-instance-revision",
+    "license_reference": "replace-with-license-provenance-and-validation-reference",
+    "input_size": [
+      640,
+      640
+    ],
+    "score_threshold": 0.85,
+    "masks_output": "mask_probabilities",
+    "scores_output": "instance_scores",
+    "mask_threshold": 0.5
+  },
+  "classifier": {
+    "path": "local/approved-garment-classifier.onnx",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "version": "replace-with-validated-classifier-revision",
+    "license_reference": "replace-with-license-provenance-and-validation-reference",
+    "input_size": [
+      184,
+      120
+    ],
+    "score_threshold": 0.8,
+    "minimum_margin": 0.2,
+    "scores": "logits",
+    "output": "class_logits",
+    "labels": [
+      "shirt",
+      "trousers",
+      "other"
+    ]
+  },
+  "landmarks": {
+    "path": "local/approved-garment-landmarks.onnx",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "version": "replace-with-validated-landmark-revision",
+    "license_reference": "replace-with-license-provenance-and-validation-reference",
+    "input_size": [
+      288,
+      384
+    ],
+    "score_threshold": 0.85,
+    "output": "landmarks",
+    "labels_by_subtype": {
+      "SHIRT": [
+        "left_high_shoulder",
+        "hem_below_shoulder",
+        "left_lower_armhole",
+        "right_lower_armhole"
+      ],
+      "TROUSER": [
+        "left_waistband_corner",
+        "right_waistband_corner",
+        "waistband_datum",
+        "crotch_junction"
+      ]
+    },
+    "views": [
+      "Front"
+    ]
+  }
+}

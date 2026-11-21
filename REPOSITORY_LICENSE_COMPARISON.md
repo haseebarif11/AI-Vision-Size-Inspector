@@ -1,0 +1,11 @@
+# Repository license comparison
+
+| Repository and source revision | Source license | Reuse decision |
+| --- | --- | --- |
+| [GarmentIQ](https://github.com/lygitdata/GarmentIQ/blob/6eba6d65f462647b48e9eed24440d609e9e671d6/LICENSE) | MIT | Original Python API and original JSON instructions can be considered with copyright and license notices preserved. Review separately adapted model implementations and provider terms before copying them. This upgrade independently implements the stage boundaries and POMs. |
+| [Kobo garment-measurements](https://github.com/kobo-labs-open-source/garment-measurements/blob/85652fc6dd0b426efc02853ee772f49c77ab3113/LICENSE) | MIT | Repository JSON and lookup example can be considered under MIT with notices. Use the definitions as reference material. Keep the sample chart separate from production approvals and verify any external standards independently. |
+| [TeeSize](https://github.com/yahyavaleo/teesize/blob/6b9c02f57b3173e16f6357e4a270d45618caf55a/LICENSE) | GPL version 3 text in source tree | No source, assets or weights incorporated. A decision about distribution compatibility would be required before integrating its copyleft code. The separate font notice is under `ui/fonts/OFL.txt`. |
+
+GarmentIQ's [Hugging Face repository](https://huggingface.co/lygitdata/garmentiq) declares MIT and lists classifier PyTorch/ONNX weights and `hrnet.pth`. The model card has no substantive provenance or terms by artifact. The source acknowledges DeepFashion2 and describes Inditex fine-tuning. Separate checkpoints for segmentation, grounding and matting have provider-specific terms. The audit did not establish permission for commercial use or redistribution of all associated weights and training data. No models or datasets are downloaded or bundled by the upgrade.
+
+TeeSize documents training on a subset of [DeepFashion2](https://github.com/switchablenorms/DeepFashion2#download-the-data). DeepFashion2 distributes password-protected data with a separate access form. The reviewed public source establishes neither dataset redistribution rights nor a commercial grant for TeeSize training data or unseen checkpoints. Treat these rights as unresolved. Kobo has no trained weights or vision dataset.

@@ -9,6 +9,14 @@ venv/
 .streamlit/secrets.toml
 config/user_settings.json
 AI Vision Size Inspector - Complete Project.zip
+AI Vision Size Inspector - Garment Upgrade.zip
+.codex-test-venv/
+.validation_runtime_*/
+*.onnx
+*.onnx.data
+*.safetensors
+*.pth
+*.pt
 data/output/*
 data/calibration/*.json
 data/inspection_desk.db*

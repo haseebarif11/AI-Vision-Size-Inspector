@@ -35,6 +35,14 @@ def rectangle_scene() -> tuple[np.ndarray, dict[str, int]]:
     return image, truth
 
 
+def separate_reference_scene() -> np.ndarray:
+    """A 320 px reference edge beside a smaller 240 by 120 px object."""
+    image = white(420, 700, 35)
+    cv2.rectangle(image, (30, 50), (350, 220), (225, 225, 225), cv2.FILLED)
+    cv2.rectangle(image, (405, 120), (645, 240), (225, 225, 225), cv2.FILLED)
+    return image
+
+
 def circle_scene(radius: int = 60) -> tuple[np.ndarray, dict[str, float]]:
     image = white(300, 300)
     cv2.circle(image, (150, 150), radius, (10, 10, 10), thickness=-1)

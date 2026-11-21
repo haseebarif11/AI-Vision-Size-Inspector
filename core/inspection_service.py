@@ -52,6 +52,8 @@ def execute_and_record_inspection(
 
     if captured_image is None or captured_image.size == 0:
         raise ValueError("Cannot inspect an empty image frame.")
+    if specification.garment_chart_entry is not None:
+        raise ValueError("Use Garment inspection for specifications with garment protocols.")
 
     # A calibrated decision must point to an immutable persisted evidence row.
     # Persisting here is transactionally part of the upcoming inspection commit.

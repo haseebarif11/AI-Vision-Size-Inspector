@@ -61,6 +61,7 @@ def load_profile(path: Path) -> CalibrationProfile:
                 source=source,
                 image_size=image_size,
                 timestamp=timestamp,
+                exclude_reference_object=payload.get("exclude_reference_object") is True,
             )
         elif method in {"rectangle", "fixed_table", "aruco"}:
             profile = calibrate_rectangle(

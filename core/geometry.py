@@ -68,6 +68,17 @@ def rotated_box(contour: np.ndarray) -> tuple[tuple[float, float], tuple[float, 
     return center, (length, width), angle, corners
 
 
+def four_sided_outline(contour: np.ndarray) -> np.ndarray | None:
+    """Keep four fitted corners when they closely follow the detected silhouette."""
+    outline = cv2.approxPolyDP(contour, 0.008 * perimeter(contour), True)
+    if len(outline) != 4 or not cv2.isContourConvex(outline):
+        return None
+    outline_area = area(outline)
+    if outline_area <= 0 or abs(area(contour) / outline_area - 1) > 0.03:
+        return None
+    return outline.reshape(4, 2)
+
+
 def _long_side(corners: np.ndarray) -> tuple[float, float, float]:
     edges = []
     for index in range(4):

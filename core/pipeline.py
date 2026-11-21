@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 
 from core.calibration import rectify
 from core.errors import VisionError
 from core.garment_measurement import estimate_garment
-from core.geometry import area, axis_aligned_box, centroid, perimeter, rotated_box, shape_descriptors
+from core.geometry import area, axis_aligned_box, centroid, four_sided_outline, perimeter, rotated_box, shape_descriptors
 from core.measurement_models import (
     UNCALIBRATED_BANNER,
     CalibrationProfile,
@@ -25,6 +26,27 @@ from core.measurement_models import (
     ShapeDescriptors,
 )
 from core.segmentation import segment
+
+
+def _measurement_mask(working: np.ndarray, calibration: CalibrationProfile | None) -> np.ndarray | None:
+    """Exclude rectification padding and the printed reference from object detection."""
+    if calibration is None or not calibration.reference_exclusion_points:
+        return None
+    matrix = np.asarray(calibration.homography, dtype=np.float64)
+    width, height = calibration.image_width, calibration.image_height
+    frame = [(0, 0), (width - 1, 0), (width - 1, height - 1), (0, height - 1)]
+
+    def project(points):
+        mapped = cv2.perspectiveTransform(np.asarray(points, dtype=np.float64).reshape(-1, 1, 2), matrix)
+        return np.rint(mapped).astype(np.int32)
+
+    allowed = np.zeros(working.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(allowed, project(frame), 255)
+    reference = project(calibration.reference_exclusion_points)
+    cv2.fillConvexPoly(allowed, reference, 0)
+    cv2.polylines(allowed, [reference], True, 0, 5)
+    return allowed
+
 
 def prepare_working_image(image: np.ndarray, calibration: CalibrationProfile | None) -> np.ndarray:
     """Return the image measurements are taken on.
@@ -64,7 +86,12 @@ def inspect_frame(
             "invalid_calibration",
         )
     working = prepare_working_image(image, calibration)
-    result = segment(working, params)
+    reference_line = None
+    if calibration is not None and calibration.method == "two_point" and calibration.exclude_reference_object:
+        if len(calibration.reference_points) == 2:
+            reference_line = tuple(calibration.reference_points)
+    result = segment(working, params, allowed_mask=_measurement_mask(working, calibration),
+                     reference_line=reference_line)
     geometry = None
     garment: list[Measurement] = []
     warnings: list[str] = []
@@ -145,8 +172,12 @@ def measure_geometry(result: SegmentationResult, calibration: CalibrationProfile
     # Two-point scale has no origin, so the centroid stays in pixels only.
     centroid_cm = None
     if report_cm and perspective and calibration is not None:
-        cx = calibration.scale_length(center[0])
-        cy = calibration.scale_length(center[1])
+        origin_x, origin_y = (0.0, 0.0)
+        if calibration.reference_exclusion_points:
+            reference = np.array([[calibration.reference_points[0]]], dtype=np.float64)
+            origin_x, origin_y = cv2.perspectiveTransform(reference, np.asarray(calibration.homography))[0, 0]
+        cx = (center[0] - origin_x) / calibration.pixels_per_cm
+        cy = (center[1] - origin_y) / calibration.pixels_per_cm
         if cx is not None and cy is not None:
             centroid_cm = (cx, cy)
 
@@ -183,6 +214,18 @@ def measure_geometry(result: SegmentationResult, calibration: CalibrationProfile
         _angle(angle, accepted),
         _count(result.object_count),
     ]
+    outline = four_sided_outline(contour) if accepted else None
+    if outline is not None:
+        edges = np.linalg.norm(np.roll(outline, -1, axis=0) - outline, axis=1)
+        side_a, side_b = (edges[:2] + edges[2:]) / 2
+        for name, label, pixels in (
+            ("outline_length", "Outline length", float(max(side_a, side_b))),
+            ("outline_width", "Outline width", float(min(side_a, side_b))),
+        ):
+            measurements.append(_dim(
+                name, label, pixels, length_cm(pixels), accepted, True, calibrated,
+                "Average of two opposing edges of the detected four-sided outline.",
+            ))
     return GeometryReport(
         object_count=result.object_count,
         centroid_px=center,
@@ -208,6 +251,7 @@ def measure_geometry(result: SegmentationResult, calibration: CalibrationProfile
         perspective_corrected=bool(calibrated and calibration and calibration.perspective_corrected),
         calibrated=calibrated,
         notes=notes,
+        outline_corners=None if outline is None else [(float(x), float(y)) for x, y in outline],
     )
 
 

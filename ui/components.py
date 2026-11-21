@@ -34,7 +34,8 @@ def fit_rgb(image_rgb: np.ndarray, max_width: int = 860) -> tuple[np.ndarray, fl
     return resized, scale
 
 
-def collect_points(image_bgr: np.ndarray, key: str, expected: int, instruction: str) -> list[tuple[float, float]]:
+def collect_points(image_bgr: np.ndarray, key: str, expected: int, instruction: str, *,
+                   inline_coordinates: bool = False, max_width: int = 860) -> list[tuple[float, float]]:
     """Collect click or typed points in the original image's pixel coordinates."""
 
     state_key = f"{key}_points"
@@ -42,13 +43,15 @@ def collect_points(image_bgr: np.ndarray, key: str, expected: int, instruction: 
     st.session_state.setdefault(state_key, [])
     st.caption(instruction)
     rgb = bgr_to_rgb(image_bgr)
-    display, scale = fit_rgb(rgb)
+    display, scale = fit_rgb(rgb, max_width=max_width)
     preview = display.copy()
     for index, (x_pos, y_pos) in enumerate(st.session_state[state_key][:expected]):
         center = (int(round(x_pos * scale)), int(round(y_pos * scale)))
         cv2.circle(preview, center, 6, (220, 50, 40), -1)
         cv2.putText(preview, str(index + 1), (center[0] + 6, center[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (20, 20, 20), 2)
-    click = _click(preview, f"{key}_picker")
+    generation = st.session_state.get(f"{key}_generation", 0)
+    picker_key = f"{key}_picker_{generation}" if max_width == 860 else f"{key}_picker_{generation}_{max_width}"
+    click = _click(preview, picker_key)
     if click and "x" in click and "y" in click:
         signature = (int(click["x"]), int(click["y"]))
         if st.session_state.get(last_key) != signature and len(st.session_state[state_key]) < expected:
@@ -63,7 +66,9 @@ def collect_points(image_bgr: np.ndarray, key: str, expected: int, instruction: 
             hide_index=True,
             use_container_width=True,
         )
-    with st.expander("Type a point instead of clicking"):
+    with (st.container() if inline_coordinates else st.expander("Type a point instead of clicking")):
+        if inline_coordinates:
+            st.caption("Type a point instead of clicking")
         typed_x = st.number_input("X pixel", min_value=0.0, max_value=float(image_bgr.shape[1] - 1), value=0.0, key=f"{key}_tx")
         typed_y = st.number_input("Y pixel", min_value=0.0, max_value=float(image_bgr.shape[0] - 1), value=0.0, key=f"{key}_ty")
         if st.button("Add typed point", key=f"{key}_add_typed"):
@@ -73,10 +78,16 @@ def collect_points(image_bgr: np.ndarray, key: str, expected: int, instruction: 
                 st.session_state[state_key].append((float(typed_x), float(typed_y)))
                 st.rerun()
     if st.button("Clear points", key=f"{key}_clear"):
-        st.session_state[state_key] = []
-        st.session_state[last_key] = None
+        reset_points(key)
         st.rerun()
     return points
+
+
+def reset_points(key: str) -> None:
+    st.session_state[f"{key}_points"] = []
+    st.session_state[f"{key}_last_click"] = None
+    generation_key = f"{key}_generation"
+    st.session_state[generation_key] = st.session_state.get(generation_key, 0) + 1
 
 
 def _click(image_rgb: np.ndarray, key: str):

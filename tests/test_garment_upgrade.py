@@ -1,0 +1,621 @@
+"""Garment geometry and production chart tests using synthetic images and temporary data."""
+
+import cv2
+import numpy as np
+import pytest
+from uuid import uuid4
+
+import core.garment_inspection as garment_service
+import core.reporting as reporting
+from core.calibration import calibrate_fixed_table, calibrate_two_point
+from core.garment_charts import (CHART_FIELDS, DIMENSION_FIELDS, EXAMPLE_LABEL, approve_chart, eligible_entries, load_chart,
+                                 suggest_size, validate_chart)
+from core.garment_inspection import GarmentScale, ModelReviewEvidence, Review, check_scale, evaluate_garment, save_garment
+from core.garment_models import ModelBundle, OnnxClassifier, configured_models, load_model_bundle
+from core.garment_protocol import PROTOCOLS
+from core.garment_vision import (CategoryPrediction, InstanceCandidate, NamedLandmark, assemble_model_proposals,
+                                 detect_outline, measure_path, path_issue, propose_landmarks, valid_mask)
+from database.engine import Base, build_engine, get_database_url, get_db_session, init_db
+from database.models import GarmentChart
+from database.repositories import (InspectionRepository, ProductRepository, ProductVariantRepository,
+                                   SpecificationRepository, StationRepository)
+from synthetic_images import crisp_params
+
+
+def scene(category):
+    image = np.full((360, 450, 3), 240, np.uint8)
+    if category == "SHIRT":
+        polygon = [(165, 80), (203, 75), (221, 89), (239, 89), (257, 75),
+                   (285, 80), (340, 98), (329, 126), (285, 115), (285, 276),
+                   (165, 276), (165, 115), (121, 126), (110, 98)]
+    else:
+        polygon = [(163, 40), (285, 40), (303, 139), (304, 236), (283, 312),
+                   (237, 312), (251, 235), (227, 137), (206, 229), (208, 312),
+                   (153, 312), (142, 231), (151, 133)]
+    cv2.fillPoly(image, [np.array(polygon, np.int32)], (35, 35, 35))
+    return image
+
+
+def outline(category, image=None, **kwargs):
+    return detect_outline(scene(category) if image is None else image, crisp_params(), None,
+                          source="synthetic", camera_id=None, **kwargs)
+
+
+@pytest.mark.parametrize("category", ["SHIRT", "TROUSER"])
+def test_detects_single_upright_garment(category):
+    result = outline(category)
+    assert result.category == category
+    assert valid_mask(result.mask, result.image.shape[:2])
+    truth = scene(category)[:, :, 0] < 100
+    mask = result.mask != 0
+    assert (mask & truth).sum() / (mask | truth).sum() > 0.96
+
+
+def test_shirt_chest_uses_approved_offset_and_internal_landmarks_abstain():
+    result = outline("SHIRT")
+    protocol = {"chest_width": {"offset_cm": 2.5}, "shoulder_width": {}}
+    props, warnings = propose_landmarks(result, "SHIRT", "Front", protocol, 10)
+    assert not warnings
+    assert "shoulder_width" not in props
+    chest = props["chest_width"].points
+    assert chest[0][1] == chest[1][1]
+    assert 140 < chest[0][1] < 165
+    assert measure_path(chest, 10) == pytest.approx(12, abs=0.2)
+    assert propose_landmarks(result, "SHIRT", "Front", protocol, None)[0] == {}
+
+
+def test_trouser_seams_are_distinct_paths_and_rise_is_manual():
+    result = outline("TROUSER")
+    names = {"inseam_length", "outseam_length", "front_rise", "back_rise", "hip_width"}
+    protocol = {name: {"offset_cm": 4} for name in names}
+    props, _ = propose_landmarks(result, "TROUSER", "Front", protocol, 10)
+    assert not {"front_rise", "back_rise"} & props.keys()
+    for name in ("inseam_length", "outseam_length"):
+        path = props[name].points
+        assert len(path) >= 3
+        assert measure_path(path, 10) > measure_path((path[0], path[-1]), 10)
+        assert path_issue(path, PROTOCOLS["TROUSER"][name], result.mask) is None
+        assert path_issue((path[0], path[-1]), PROTOCOLS["TROUSER"][name], result.mask)
+    assert props["inseam_length"].points[-1][0] > props["outseam_length"].points[-1][0]
+    assert measure_path(((0, 0), (3, 4)), 1, circumference=True) == 10
+    assert measure_path(((0, 0), (3, 4)), float("nan")) is None
+
+
+def test_multiple_objects_and_model_fallback():
+    image = scene("SHIRT")
+    cv2.rectangle(image, (15, 35), (70, 100), (35, 35, 35), -1)
+    assert outline("SHIRT", image).mask is None
+
+    class Unavailable:
+        version = "test"
+
+        def predict_mask(self, image):
+            raise FileNotFoundError("test")
+
+        def predict(self, *args):
+            raise OSError("test")
+
+    result = outline("SHIRT", detector=Unavailable())
+    assert result.category == "SHIRT" and result.warnings
+    proposed, warnings = propose_landmarks(result, "SHIRT", "Front",
+                                           {"bottom_hem_width": {}}, 10, Unavailable())
+    assert "bottom_hem_width" in proposed and warnings
+
+
+def chart_payload():
+    from core.garment_protocol import PROTOCOL_VERSION
+
+    dimensions = [
+        {"dimension": "chest_width", "target_cm": 12, "lower_tolerance_cm": 1,
+         "upper_tolerance_cm": 2, "unit": "cm", "required": True, "offset_cm": 2.5, "basis": "direct"},
+        {"dimension": "bottom_hem_width", "target_cm": 12, "lower_tolerance_cm": 1,
+         "upper_tolerance_cm": 1, "unit": "cm", "required": True, "basis": "direct"},
+    ]
+    return {"code": "TEST", "version": "01", "category": "SHIRT", "brand": "Brand",
+            "manufacturer": "Maker", "customer": "Customer", "style": "Tee", "fit_system": "Unisex",
+            "fit_type": "Regular", "effective_date": "2024-01-01", "protocol_version": PROTOCOL_VERSION,
+            "entries": [{"size": "S", "sku": "TEE-S", "dimensions": dimensions},
+                        {"size": "M", "sku": "TEE-M",
+                         "dimensions": [dict(d, target_cm=13) for d in dimensions]}]}
+
+
+@pytest.fixture
+def chart_db(tmp_path, monkeypatch):
+    monkeypatch.setenv("GARMENT_CHART_ADMIN_TOKEN", "test-only")
+    engine = build_engine(get_database_url(tmp_path / "garments.sqlite3"))
+    init_db(engine)
+    with get_db_session(engine) as session:
+        product = ProductRepository(session).create("TEE", "Tee", "garment")
+        for size in ("S", "M"):
+            ProductVariantRepository(session).create(product.id, size, SKU=f"TEE-{size}")
+    yield engine
+    engine.dispose()
+
+
+def test_chart_approval_matching_and_restart(chart_db):
+    with get_db_session(chart_db) as session:
+        with pytest.raises(ValueError, match="credential"):
+            approve_chart(session, chart_payload(), approver="Tester", credential="")
+        chart = approve_chart(session, chart_payload(), approver="Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+        chart_id = chart.id
+    init_db(chart_db)
+    with get_db_session(chart_db) as session:
+        chart = session.get(GarmentChart, chart_id)
+        entries = eligible_entries(chart)
+        assert chart.version == "01"
+        assert suggest_size(entries, {"chest_width": 12}, calibrated=True).status == "INSUFFICIENT DATA"
+        both = {"chest_width": 12, "bottom_hem_width": 12}
+        match = suggest_size(entries, both, calibrated=True)
+        assert match.status == "AMBIGUOUS"
+        assert match.suggested_size == "S"
+        assert suggest_size(entries, both, calibrated=False).status == "INSUFFICIENT DATA"
+        assert suggest_size(entries, dict.fromkeys(both, 25), calibrated=True).status == "NO MATCH"
+        assert suggest_size(entries, dict.fromkeys(both, 11), calibrated=True).suggested_size == "S"
+
+
+def test_chart_requires_consistent_protocol():
+    payload = chart_payload()
+    payload["entries"][1]["dimensions"][0]["offset_cm"] = 3
+    with pytest.raises(ValueError, match="same"):
+        validate_chart(payload)
+
+
+def test_csv_and_json_import_agree():
+    import csv
+    import io
+    import json
+
+    payload = chart_payload()
+    output = io.StringIO()
+    writer = csv.DictWriter(output, CHART_FIELDS + ("size", "sku") + DIMENSION_FIELDS)
+    writer.writeheader()
+    for entry in payload["entries"]:
+        for dim in entry["dimensions"]:
+            writer.writerow({**{key: payload[key] for key in CHART_FIELDS}, "size": entry["size"], "sku": entry["sku"], **dim})
+    assert load_chart(output.getvalue().encode(), "csv") == load_chart(json.dumps(payload).encode(), "json")
+
+
+def test_physical_scale_requires_reference_and_frame(chart_db):
+    from dataclasses import replace
+
+    profile = calibrate_two_point((20, 30), (120, 30), 10, image_size=(450, 360), camera_id="sample")
+    args = dict(frame_size=(450, 360), camera_id="sample", source_type="image_upload", same_frame=True,
+                reference_confirmed=True)
+    with get_db_session(chart_db) as session:
+        assert check_scale(session, profile, **args).pixels_per_cm == 10
+        assert check_scale(session, profile, **dict(args, reference_confirmed=False)).profile is None
+        assert check_scale(session, profile, **dict(args, same_frame=False)).profile is None
+        assert check_scale(session, profile, **dict(args, camera_id="other")).profile is None
+        assert check_scale(session, replace(profile, pixels_per_cm=float("inf")), **args).profile is None
+        assert check_scale(session, replace(profile, source="size-inspector-print-v1"), **args).profile is None
+
+
+def test_garment_fixed_station_requires_verified_matching_source(chart_db):
+    profile = calibrate_fixed_table([(10, 10), (410, 10), (410, 300), (10, 300)], 40, 29,
+                                    image_size=(450, 360), camera_id="camera", source="camera")
+    with get_db_session(chart_db) as session:
+        repo = StationRepository(session)
+        station = repo.create_or_update("GARMENT", "Garment table", source_identifier="camera")
+        row = repo.save_calibration(station.id, None, "camera", 450, 360, 40, 29, profile.to_dict(), "VALID")
+        args = dict(frame_size=(450, 360), camera_id="camera", source_type="local_webcam", same_frame=True,
+                    reference_confirmed=False, station_id=station.id, station_profile_id=row.id)
+        assert check_scale(session, profile, **args).profile is None
+        repo.record_verification(row.id, "PASS", "Independent reference", "QA", reference_width_cm=40,
+                                 reference_height_cm=29, measured_width_cm=40, measured_height_cm=29, threshold_cm=0.1)
+        assert check_scale(session, profile, **args).station_profile_id == row.id
+        assert check_scale(session, profile, **dict(args, source_type="image_upload")).profile is None
+        assert check_scale(session, profile, **dict(args, camera_id="different")).profile is None
+
+
+def test_manual_offset_uses_reference_and_approved_distance(chart_db):
+    result = outline("SHIRT")
+    profile = calibrate_two_point((20, 30), (120, 30), 10, image_size=(450, 360), camera_id="sample")
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, chart_payload(), approver="Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+        scale = check_scale(session, profile, frame_size=(450, 360), camera_id="sample", source_type="image_upload",
+                            same_frame=True, reference_confirmed=True)
+        entries = eligible_entries(chart)
+        for row, expected in ((152, 12), (160, None)):
+            reviews = {"chest_width": Review("MANUAL", ((165, row), (285, row)), (170, 127))}
+            decision, _, data = evaluate_garment(chart, entries[0], result, "Front", scale, {}, reviews,
+                                                 flat_confirmed=True, entries=entries)
+            assert decision.dimensions[0].actual_cm == expected
+            assert data["chest_width"]["manual_offset_reference"]["y"] == 127
+
+
+def test_review_snapshot_and_pdf_agree_after_reopen(chart_db, tmp_path, monkeypatch):
+    monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
+    result = outline("SHIRT")
+    profile = calibrate_two_point((20, 30), (120, 30), 10, image_size=(450, 360), camera_id="sample")
+    request_id = uuid4()
+    interrupted = tmp_path / "data" / "inspections" / f"GAR-{request_id.hex.upper()}"
+    interrupted.mkdir(parents=True)
+    (interrupted / "original.png").write_bytes(b"interrupted write")
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, chart_payload(), approver="QA Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+        scale = check_scale(session, profile, frame_size=(450, 360), camera_id="sample", source_type="image_upload",
+                            same_frame=True, reference_confirmed=True)
+        entries = eligible_entries(chart)
+        proposals, _ = propose_landmarks(result, "SHIRT", "Front", chart.protocol, scale.pixels_per_cm)
+        points = tuple((float(x), float(y)) for x, y in proposals["bottom_hem_width"].points)
+        reviews = {"chest_width": Review("MANUAL", proposals["chest_width"].points, (170, 127)),
+                   "bottom_hem_width": Review("MANUAL", points)}
+        decision, _, evidence = evaluate_garment(chart, entries[0], result, "Front", scale, proposals, {},
+                                                 flat_confirmed=True, entries=entries)
+        assert decision.overall_status == "INCOMPLETE"
+        assert evidence["chest_width"]["status"] == "UNREVIEWED"
+        uncalibrated, match, _ = evaluate_garment(chart, entries[0], result, "Front", GarmentScale(None, "NONE", "Missing"),
+                                                 proposals, reviews, flat_confirmed=True, entries=entries)
+        assert uncalibrated.overall_status == "INCOMPLETE"
+        assert all(d.actual_cm is None for d in uncalibrated.dimensions)
+        assert match.status == "INSUFFICIENT DATA"
+        args = dict(chart=chart, declared=entries[0], original=scene("SHIRT"), outline=result,
+                    view="Front", scale=scale, proposals=proposals, reviews=reviews, flat_confirmed=True,
+                    operator="QA <Tester>", batch="REGRESSION", source="test-shirt.png", camera_id="sample",
+                    source_type="image_upload", captured_at=None, request_id=request_id)
+        record = save_garment(session, **args)
+        record_id = record.id
+        assert save_garment(session, **args).id == record_id
+        revised = chart_payload()
+        revised["version"] = "02"
+        revised["entries"][0]["dimensions"][0]["target_cm"] = 14
+        approve_chart(session, revised, approver="QA Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+    init_db(chart_db)
+    with get_db_session(chart_db) as session:
+        record = InspectionRepository(session).get(record_id)
+        saved = record.garment_evidence
+        assert saved.snapshot["chart"]["version"] == "01"
+        assert saved.snapshot["measurements"]["bottom_hem_width"]["status"] == "CORRECTED"
+        assert saved.snapshot["measurements"]["chest_width"]["landmarks"][0]["confidence"] is None
+        assert record.overall_status == "PASS"
+        assert record.measurements[0].expected_cm == 12
+        assert record.measurements[0].actual_cm == saved.snapshot["measurements"]["chest_width"]["actual_cm"]
+        rendered = []
+        original_paragraph = reporting.Paragraph
+
+        def capture_paragraph(value, *args, **kwargs):
+            rendered.append(value)
+            return original_paragraph(value, *args, **kwargs)
+
+        monkeypatch.setattr(reporting, "Paragraph", capture_paragraph)
+        path = reporting.generate_inspection_pdf(record, tmp_path / "garment.pdf")
+        assert path.read_bytes().startswith(b"%PDF")
+        assert (tmp_path / record.annotated_image_path).is_file()
+        assert (interrupted / "original.png").read_bytes().startswith(b"\x89PNG")
+        assert f"{record.measurements[0].actual_cm:.2f} cm" in rendered
+        assert f"{record.measurements[0].expected_cm:.2f} cm" in rendered
+        assert any("TEST v01" in value for value in rendered)
+
+
+def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import database.engine as database_engine
+    import ui.garment as garment_ui
+
+    class IncorrectCategory:
+        version = "streamlit-classifier-fixture"
+
+        def predict_category(self, image, mask):
+            return CategoryPrediction("TROUSER", "trousers", 0.94, "model_probability", self.version)
+
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", chart_db)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(chart_db))
+    monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(garment_ui, "configured_models", lambda: ModelBundle(classifier=IncorrectCategory(), status="PARTIAL"))
+    with get_db_session(chart_db) as session:
+        approve_chart(session, chart_payload(), approver="Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.session_state["captured_bgr"] = scene("SHIRT")
+    app.session_state["source_name"] = "shirt.png"
+    app.session_state["camera_id"] = "synthetic-shirt"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["capture_source_type"] = "image_upload"
+    app.run(timeout=60)
+    assert not app.exception
+    app.button(key="garment_analyze").click().run(timeout=60)
+    assert not app.exception
+    category = next(widget for widget in app.selectbox if widget.label == "Garment category")
+    assert category.value == "TROUSER"
+    category.set_value("SHIRT").run(timeout=60)
+    next(widget for widget in app.text_input if widget.label == "Category correction reason").set_value("Visible sleeves").run(timeout=60)
+    next(w for w in app.checkbox if "fully visible garment" in w.label).check().run(timeout=60)
+    assert not app.exception
+    app.selectbox(key="garment_mark_focus").set_value("bottom_hem_width").run(timeout=60)
+    app.checkbox(key="garment_mark_manual_bottom_hem_width").check().run(timeout=60)
+    assert not app.exception
+    app.session_state["garment_mark_points_bottom_hem_width_points"] = [(165.0, 276.0), (285.0, 276.0)]
+    app.run(timeout=60)
+    app.button(key="garment_mark_apply_bottom_hem_width").click().run(timeout=60)
+    assert not app.exception
+    next(w for w in app.text_input if w.label == "Inspection operator").set_value("Studio Test")
+    next(w for w in app.button if w.label == "Save garment inspection").click().run(timeout=60)
+    assert not app.exception
+    assert any("Saved GAR-" in item.value and "INCOMPLETE" in item.value for item in app.success)
+    with get_db_session(chart_db) as session:
+        records, _ = InspectionRepository(session).list()
+        model = records[0].garment_evidence.snapshot["model_evidence"]
+        assert model["confirmed_category"] == "SHIRT" and model["prediction"]["category"] == "TROUSER"
+        assert model["category_override_reason"] == "Visible sleeves"
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.radio(key="page").set_value("Inspection History").run(timeout=60)
+    assert not app.exception
+    assert any("Garment protocol" in item.label for item in app.expander)
+
+
+def test_additive_garment_tables_preserve_legacy_inspections(tmp_path):
+    engine = build_engine(get_database_url(tmp_path / "legacy.sqlite3"))
+    Base.metadata.create_all(engine, tables=[table for table in Base.metadata.sorted_tables
+                                            if not table.name.startswith("garment_")])
+    with get_db_session(engine) as session:
+        product = ProductRepository(session).create("OLD", "Legacy shape", "custom")
+        variant = ProductVariantRepository(session).create(product.id, "A", SKU="OLD-A")
+        repo = SpecificationRepository(session)
+        spec = repo.create(variant.id, "Existing approved shape")
+        repo.add_dimension(spec.id, "overall_length", 21.23)
+        repo.approve(spec.id, "Legacy QA")
+        old = InspectionRepository(session).create(variant.id, spec.id, "PASS", "Legacy operator", [
+            {"dimension_name": "overall_length", "expected_cm": 21.23, "actual_cm": 21.23456789,
+             "status": "PASS", "signed_deviation_cm": 0.00456789}])
+        old_id = old.id
+    init_db(engine)
+    init_db(engine)
+    with get_db_session(engine) as session:
+        saved = InspectionRepository(session).get(old_id)
+        assert saved.overall_status == "PASS"
+        assert saved.garment_evidence is None
+        assert saved.measurements[0].actual_cm == 21.23456789
+        assert saved.measurements[0].expected_cm == 21.23
+    engine.dispose()
+
+
+def test_validation_metrics_count_unavailable_trials(tmp_path):
+    from scripts.validate_garment_accuracy import analyze_landmarks, analyze_measurements
+
+    dimensions = tmp_path / "dimensions.csv"
+    dimensions.write_text(
+        "garment_id,station_id,category,protocol,dimension,capture_id,method,reference_cm,predicted_cm\n"
+        "g1,s1,SHIRT,v1,chest_width,a,AUTO,20,19\n"
+        "g1,s1,SHIRT,v1,chest_width,b,AUTO,20,23\n"
+        "g1,s1,SHIRT,v1,chest_width,c,AUTO,20,\n", encoding="utf-8")
+    scored = analyze_measurements(dimensions)
+    assert scored["dimension_accuracy"][0]["mae_cm"] == 2
+    assert scored["dimension_accuracy"][0]["mean_relative_error_pct"] == 10
+    assert scored["dimension_accuracy"][0]["unavailable"] == 1
+    assert scored["repeatability"][0]["range_cm"] == 4
+    points = tmp_path / "landmarks.csv"
+    points.write_text(
+        "category,station_id,protocol,landmark,method,reference_x,reference_y,predicted_x,predicted_y\n"
+        "SHIRT,s1,v1,hem,AUTO,0,0,3,4\n"
+        "SHIRT,s1,v1,hem,AUTO,0,0,,\n", encoding="utf-8")
+    assert analyze_landmarks(points, 5)[0]["within_threshold_pct"] == 50
+
+
+
+
+def test_instance_masks_precede_contour_rules_and_multiple_garments_stop():
+    mask = (scene("SHIRT")[:, :, 0] < 100).astype(np.uint8) * 255
+    image = scene("SHIRT")
+    cv2.rectangle(image, (15, 35), (70, 100), (35, 35, 35), -1)
+
+    class Instances:
+        version = "instance-fixture"
+
+        def __init__(self, candidates):
+            self.candidates = candidates
+
+        def predict_instances(self, _):
+            return self.candidates
+
+    def run(candidates, candidate_image=image):
+        return detect_outline(candidate_image, crisp_params(), None, source="fixture", camera_id=None,
+                              instances=Instances(candidates))
+
+    assert outline("SHIRT", image).mask is None
+    model = run([InstanceCandidate(mask, 0.97)])
+    assert model.version == "instance-fixture"
+    assert model.instance_score == 0.97
+    assert np.array_equal(model.mask, mask)
+    multiple = run([InstanceCandidate(mask, 0.97), InstanceCandidate(mask.copy(), 0.92)])
+    assert multiple.mask is None and "Multiple" in multiple.reason
+    assert run([]).mask is None
+    clipped = np.roll(mask, -75, axis=0)
+    assert run([InstanceCandidate(clipped, 0.98)]).mask is None
+
+
+@pytest.mark.parametrize(("scores", "expected"), [
+    ([0.91, 0.05, 0.04], "SHIRT"),
+    ([0.04, 0.92, 0.04], "TROUSER"),
+    ([0.47, 0.46, 0.07], None),
+    ([0.02, 0.02, 0.96], None),
+])
+def test_classifier_preserves_native_label_and_abstains(scores, expected):
+    class Graph:
+        version = "classifier-fixture"
+        threshold = 0.8
+
+        def run(self, cropped, outputs):
+            assert min(cropped.shape[:2]) > 1 and outputs == ["class"]
+            return [np.array([scores])]
+
+    result = outline("SHIRT")
+    model = OnnxClassifier(Graph(), {"output": "class", "scores": "probabilities", "minimum_margin": 0.2,
+                                    "labels": ["short sleeve top", "trousers", "shorts"]})
+    prediction = model.predict_category(result.image, result.mask)
+    assert prediction.category == expected
+    assert prediction.subtype in model.labels
+    assert prediction.crop_xywh[2] < result.image.shape[1]
+    assert bool(prediction.reason) is (expected is None)
+
+
+def test_incorrect_classifier_can_be_reviewed_and_logged(chart_db):
+    class IncorrectCategory:
+        version = "wrong-class-fixture"
+
+        def predict_category(self, image, mask):
+            return CategoryPrediction("TROUSER", "trousers", 0.95, "model_probability", self.version)
+
+    result = outline("SHIRT", classifier=IncorrectCategory())
+    assert result.category == "TROUSER"
+    assert result.prediction.subtype == "trousers"
+    scale = GarmentScale(None, "NO SCALE", "Fixture")
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, chart_payload(), approver="Fixture", credential="test-only",
+                              manufacturer_review="QA-01")
+        entries = eligible_entries(chart)
+        with pytest.raises(ValueError, match="record a reason"):
+            evaluate_garment(chart, entries[0], result, "Front", scale, {}, {}, flat_confirmed=True, entries=entries)
+        decision, _, _ = evaluate_garment(chart, entries[0], result, "Front", scale, {}, {}, flat_confirmed=True,
+                                         entries=entries, model_review=ModelReviewEvidence("SHIRT", "Visible sleeves"))
+        assert decision.overall_status == "INCOMPLETE"
+
+
+def test_named_model_anchors_use_chart_offsets_and_missing_points_abstain():
+    result = outline("SHIRT")
+
+    class Landmarks:
+        version = "landmark-fixture"
+
+        def predict_points(self, image, mask, category, subtype):
+            assert category == "SHIRT"
+            return {"left_lower_armhole": NamedLandmark((165, 125), 0.93),
+                    "right_lower_armhole": NamedLandmark((285, 127), 0.96),
+                    "left_shoulder_join": NamedLandmark((167, 81), 0.91)}, (100, 70, 250, 210)
+
+    protocol = {"chest_width": {"offset_cm": 2.5}, "shoulder_width": {}, "sleeve_length_left": {}}
+    proposals, anchors, crop, warning = assemble_model_proposals(result, "SHIRT", protocol, 10, Landmarks())
+    assert set(proposals) == {"chest_width"}
+    assert proposals["chest_width"].reference == (285, 127)
+    assert all(p[1] == 152 for p in proposals["chest_width"].points)
+    assert len(anchors) == 3 and crop == (100, 70, 250, 210) and not warning
+    assert not assemble_model_proposals(result, "SHIRT", protocol, None, Landmarks())[0]
+
+
+def test_trouser_seam_guides_cannot_be_accepted_as_measurements(chart_db):
+    with get_db_session(chart_db) as session:
+        product = ProductRepository(session).create("PANT", "Trousers", "trouser")
+        ProductVariantRepository(session).create(product.id, "30", SKU="PANT-30")
+        payload = chart_payload()
+        payload.update(category="TROUSER", code="PANT", entries=[{"sku": "PANT-30", "size": "30", "dimensions": [
+            {"dimension": name, "target_cm": 26, "lower_tolerance_cm": 1, "upper_tolerance_cm": 1,
+             "required": True, "unit": "cm", "basis": "direct"} for name in ("inseam_length", "outseam_length")
+        ]}])
+        chart = approve_chart(session, payload, approver="Fixture", credential="test-only", manufacturer_review="QA-01")
+        entries = eligible_entries(chart)
+        result = outline("TROUSER")
+        profile = calibrate_two_point((20, 30), (120, 30), 10, image_size=(450, 360), camera_id="sample")
+        scale = check_scale(session, profile, frame_size=(450, 360), camera_id="sample", source_type="image_upload",
+                            same_frame=True, reference_confirmed=True)
+        proposals, _ = propose_landmarks(result, "TROUSER", "Front", chart.protocol, scale.pixels_per_cm)
+        reviews = {"inseam_length": Review("AUTO"), "outseam_length": Review("MANUAL", proposals["outseam_length"].points)}
+        decision, suggestion, data = evaluate_garment(chart, entries[0], result, "Front", scale, proposals, reviews,
+                                                        flat_confirmed=True, entries=entries)
+        assert all(d.actual_cm is None for d in decision.dimensions)
+        assert suggestion.status == "INSUFFICIENT DATA"
+        assert data["inseam_length"]["status"] == "WITHHELD"
+        reviews["outseam_length"] = Review("MANUAL", proposals["outseam_length"].points, seam_confirmed=True)
+        decision, _, data = evaluate_garment(chart, entries[0], result, "Front", scale, proposals, reviews,
+                                             flat_confirmed=True, entries=entries)
+        assert decision.dimensions[1].actual_cm == measure_path(proposals["outseam_length"].points, 10)
+        assert data["outseam_length"]["accepted_evidence"] == "MANUAL_VISIBLE_SEAM"
+
+
+def test_example_templates_are_equivalent_and_require_manufacturer_review(chart_db):
+    from pathlib import Path
+
+    templates = Path(__file__).resolve().parents[1] / "examples" / "size_charts"
+    with get_db_session(chart_db) as session:
+        for category in ("shirt", "trouser"):
+            stem = templates / f"{category}-NON-PRODUCTION-EXAMPLE"
+            example = load_chart(stem.with_suffix(".csv").read_bytes(), "csv")
+            assert example == load_chart(stem.with_suffix(".json").read_bytes(), "json")
+            assert example["usage"] == EXAMPLE_LABEL
+            with pytest.raises(ValueError, match=EXAMPLE_LABEL):
+                approve_chart(session, example, approver="Fixture", credential="test-only", manufacturer_review="QA-01")
+        with pytest.raises(ValueError, match="manufacturer_review"):
+            approve_chart(session, chart_payload(), approver="Fixture", credential="test-only")
+        chart = approve_chart(session, chart_payload(), approver="Fixture", credential="test-only",
+                              manufacturer_review="QA-01")
+        assert chart.metadata_snapshot["manufacturer_review"] == "QA-01"
+
+
+def test_missing_and_changed_local_model_assets(tmp_path, monkeypatch):
+    import json
+
+    manifest = tmp_path / "manifest.json"
+    monkeypatch.setenv("GARMENT_MODEL_MANIFEST", str(manifest))
+    assert configured_models().status == "MISSING"
+    manifest.write_text(json.dumps({"schema_version": 1, "instances": {"path": "model.onnx", "sha256": "0" * 64}}),
+                        encoding="utf-8")
+    assert "model file missing" in configured_models().details[0]
+    (tmp_path / "model.onnx").write_bytes(b"invalid bytes")
+    assert "incompatible" in configured_models().details[0]
+
+
+@pytest.mark.parametrize("category,angle", [("SHIRT", 18), ("SHIRT", -12), ("TROUSER", 9), ("TROUSER", -14)])
+def test_instance_provider_preserves_varied_flat_lay_silhouettes(category, angle):
+    image = scene(category)
+    matrix = cv2.getRotationMatrix2D((225, 180), angle, 0.88)
+    image = cv2.warpAffine(image, matrix, (450, 360), borderValue=(240, 240, 240))
+    known_mask = (image[:, :, 0] < 100).astype(np.uint8) * 255
+
+    class Fixtures:
+        version = "silhouette-fixture"
+
+        def predict_instances(self, _):
+            return [InstanceCandidate(known_mask, 0.96)]
+
+        def predict_category(self, _, mask):
+            assert np.array_equal(mask, known_mask)
+            return CategoryPrediction(category, category.lower(), 0.98, "model_probability", self.version)
+
+    fixture = Fixtures()
+    detected = outline(category, image, instances=fixture, classifier=fixture)
+    assert detected.category == category
+    assert np.array_equal(detected.mask, known_mask)
+
+
+def test_real_onnx_runtime_executes_local_synthetic_graphs(tmp_path):
+    """Runtime smoke only. Constant tensor fixture graphs are not trained models."""
+    import hashlib
+    import json
+
+    pytest.importorskip("onnxruntime")
+    onnx = pytest.importorskip("onnx")
+    image = scene("SHIRT")
+    mask = (image[:, :, 0] < 100).astype(np.float32)[None, None]
+    settings = {"schema_version": 1}
+    fixtures = {
+        "instances": ({"masks": mask, "scores": np.array([[0.97]], np.float32)},
+                      {"masks_output": "masks", "scores_output": "scores", "mask_threshold": 0.5}),
+        "classifier": ({"labels": np.array([[0.95, 0.03, 0.02]], np.float32)},
+                       {"output": "labels", "scores": "probabilities", "minimum_margin": 0.2,
+                        "labels": ["short sleeve top", "trousers", "shorts"]}),
+        "landmarks": ({"points": np.array([[[0.3, 0.2, 0.95], [0.7, 0.2, 0.94]]], np.float32)},
+                      {"output": "points", "labels_by_subtype": {
+                          "short sleeve top": ["left_shoulder_join", "right_shoulder_join"]}}),
+    }
+    helper = onnx.helper
+    for role, (outputs, extra) in fixtures.items():
+        nodes = [helper.make_node("Constant", [], [name], value=onnx.numpy_helper.from_array(value))
+                 for name, value in outputs.items()]
+        graph = helper.make_graph(nodes, role,
+                                  [helper.make_tensor_value_info("input", onnx.TensorProto.FLOAT, [1, 3, 16, 16])],
+                                  [helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, value.shape)
+                                   for name, value in outputs.items()])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        path = tmp_path / f"{role}.onnx"
+        onnx.save(model, path)
+        settings[role] = {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                          "version": "synthetic-smoke-v1", "license_reference": "self-generated test fixture",
+                          "input_size": [16, 16], "score_threshold": 0.8, **extra}
+    manifest = tmp_path / "models.json"
+    manifest.write_text(json.dumps(settings), encoding="utf-8")
+    bundle = load_model_bundle(str(manifest))
+    assert bundle.status == "READY", bundle.details
+    result = outline("SHIRT", instances=bundle.instances, classifier=bundle.classifier)
+    assert result.prediction.subtype == "short sleeve top" and result.category == "SHIRT"
+    proposals, points, crop, error = assemble_model_proposals(result, "SHIRT", {"shoulder_width": {}},
+                                                              None, bundle.landmarks)
+    assert set(proposals) == {"shoulder_width"} and len(points) == 2 and crop and not error

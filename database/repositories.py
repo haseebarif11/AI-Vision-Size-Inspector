@@ -61,7 +61,7 @@ class ProductRepository:
         if not name:
             raise RepositoryError("Product name cannot be empty.", "empty_product_name")
 
-        allowed_categories = {"sportswear", "garment", "packaging", "manufacturing", "agriculture", "custom"}
+        allowed_categories = {"sportswear", "garment", "shirt", "trouser", "packaging", "manufacturing", "agriculture", "custom"}
         if cat not in allowed_categories:
             cat = "custom"
 
@@ -514,6 +514,8 @@ class SpecificationRepository:
         product_variant_id: int | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        *,
+        include_garment_charts: bool = True,
     ) -> list[MeasurementSpecification]:
         query = (
             self.session.query(MeasurementSpecification)
@@ -530,6 +532,8 @@ class SpecificationRepository:
             query = query.filter(MeasurementSpecification.status == status.upper())
         if customer_id is not None:
             query = query.filter(MeasurementSpecification.customer_id == customer_id)
+        if not include_garment_charts:
+            query = query.filter(~MeasurementSpecification.garment_chart_entry.has())
         return query.all()
 
     def export_dict(self, spec_id: int) -> dict[str, Any]:

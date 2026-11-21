@@ -1,0 +1,413 @@
+"""Garment inspection and chart approval inside the existing measurement studio."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import hashlib
+import os
+from uuid import uuid4
+
+import streamlit as st
+from reportlab.platypus.doctemplate import LayoutError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from core.errors import VisionError
+from core.garment_charts import EXAMPLE_LABEL, approve_chart, catalog_variants, eligible_entries, load_chart
+from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
+                                     proposal_review_issue, save_garment)
+from core.garment_models import configured_models
+from core.garment_protocol import PROTOCOLS
+from core.garment_vision import assemble_model_proposals, detect_outline, propose_landmarks
+from core.reporting import generate_inspection_pdf
+from database.engine import get_db_session
+from database.models import GarmentChart, GarmentInspectionEvidence, Inspection, InspectionMeasurement
+from database.repositories import RepositoryError
+from ui.components import collect_points, show_bgr
+
+OFFSET_REFERENCES = {
+    "chest_width": "the lower of the two armholes",
+    "body_waist_width": "the bottom body hem",
+    "hip_width": "the top edge of the waistband",
+    "upper_thigh_width": "the visible crotch junction",
+    "knee_width": "the visible crotch junction",
+}
+
+
+def render_garment_charts():
+    st.subheader("Approve a garment size chart")
+    st.caption("Create the product and every size SKU in Product Catalog first. Review the imported chart before approving a new version.")
+    upload = st.file_uploader("Size chart CSV or JSON", type=["csv", "json"], key="garment_chart_upload")
+    if upload is None:
+        return
+    content = upload.getvalue()
+    try:
+        payload = load_chart(content, upload.name.rsplit(".", 1)[-1])
+        if payload.get("usage") == EXAMPLE_LABEL:
+            st.warning("NON-PRODUCTION EXAMPLE · Preview only. Create a new manufacturer-reviewed production chart.")
+            st.json(payload, expanded=2)
+            return
+        with get_db_session() as session:
+            variants = catalog_variants(session, payload)
+            product = next(iter(variants.values())).product
+            st.write(f"{product.product_name} · {product.item_code}")
+    except (ValueError, RepositoryError) as exc:
+        st.error(str(exc))
+        return
+    signature = hashlib.sha256(content).hexdigest()
+    st.json(payload, expanded=2)
+    if not os.environ.get("GARMENT_CHART_ADMIN_TOKEN"):
+        st.info("Set GARMENT_CHART_ADMIN_TOKEN on the server to enable chart approval.")
+        return
+    with st.form(f"garment_approval_{signature}", clear_on_submit=True):
+        approver = st.text_input("Administrator name")
+        credential = st.text_input("Administrator credential", type="password")
+        manufacturer_review = st.text_input("Manufacturer review reference", help="Enter the approved specification or sign-off identifier.")
+        confirm = st.checkbox("I verified manufacturer sign-off, SKU mapping, POMs, targets and tolerances for this chart version.")
+        approve = st.form_submit_button("Approve chart")
+    if approve:
+        if not confirm:
+            st.error("Confirm your review before approval.")
+            return
+        try:
+            with get_db_session() as session:
+                chart = approve_chart(session, payload, approver=approver, credential=credential,
+                                      manufacturer_review=manufacturer_review)
+                chart_id = chart.id
+        except IntegrityError:
+            st.error("The chart version or a linked specification already exists. Use a new version.")
+        except (ValueError, RepositoryError) as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Approved chart #{chart_id} · {payload['code']} v{payload['version']}.")
+
+
+def render_garment_inspection(image, identity, params, *, mask_detector=None, landmark_detector=None):
+    st.subheader("Garment inspection")
+    with st.expander("Import and approve size charts"):
+        render_garment_charts()
+    if image is None:
+        st.info("Add a garment image in Capture, then set its physical calibration in Calibrate.")
+        return
+    state = st.session_state
+    source, camera_id = identity[:2]
+    source_type = state.get("capture_source_type") or "unknown"
+    profile = state.get("calibration")
+    frame_key = hashlib.sha256(repr((identity, profile)).encode()).hexdigest()
+    station_id = state.get("station_id")
+    station_profile_id = state.get("station_calibration_profile_id")
+    if st.button("Analyze garment", key="garment_analyze", type="primary"):
+        state.garment_analyzed_frame = frame_key
+        state.garment_outline_cache = None
+    if state.get("garment_analyzed_frame") != frame_key:
+        return
+    models = configured_models()
+    st.caption(f"Local garment models · {models.status}")
+    for detail in models.details:
+        st.caption(detail)
+    reference_confirmed = False
+    if profile and not station_profile_id and profile.source in {
+            "manual-two-point", "known-rectangle", "calibration-grid", "aruco"}:
+        label = ("I independently measured the reference on the garment plane and confirmed that the camera is directly overhead."
+                 if not profile.perspective_corrected else
+                 "I independently measured the physical reference and placed it on the garment plane.")
+        reference_confirmed = st.checkbox(label, key=f"garment_reference_{frame_key}")
+    with get_db_session() as session:
+        try:
+            scale = check_scale(
+                session, profile, frame_size=identity[-2:], camera_id=camera_id,
+                source_type=source_type, reference_confirmed=reference_confirmed,
+                same_frame=(identity == state.get("station_profile_frame") if station_profile_id is not None
+                            else identity == state.get("manual_calibration_frame")),
+                station_id=station_id, station_profile_id=station_profile_id)
+            st.caption(f"{scale.status} · {scale.reason}")
+            inspection_key = (frame_key, scale.status, repr(params), models.revision, *(getattr(provider, "version", None) for provider in (
+                mask_detector, landmark_detector, models.instances, models.classifier, models.landmarks)))
+            cached = state.get("garment_outline_cache")
+            if cached is None or cached[0] != inspection_key:
+                outlined = detect_outline(image, params, scale.profile, source=source or "frame", camera_id=camera_id,
+                                          detector=mask_detector, instances=models.instances, classifier=models.classifier)
+                state.garment_outline_cache = (inspection_key, outlined)
+            else:
+                outlined = cached[1]
+        except (VisionError, ValueError) as exc:
+            st.error(str(exc))
+            return
+        if outlined.mask is None:
+            st.error(outlined.reason)
+            return
+        for warning in outlined.warnings:
+            st.caption(warning)
+        detected = outlined.category
+        inference_key = hashlib.sha256(repr(inspection_key).encode()).hexdigest()
+        prediction = outlined.prediction
+        if prediction:
+            score = f" · model score {prediction.score:.2f}" if prediction.score is not None else ""
+            st.caption(f"Model label: {prediction.subtype or 'unavailable'}{score} · {prediction.reason or 'Confirm the category below.'}")
+        elif detected is None:
+            st.warning("Category unavailable. Select it manually after reviewing the outline.")
+        else:
+            st.caption(f"Outline suggests {detected.lower()} · contour heuristic")
+        selected = st.selectbox("Garment category", ["Select category", *PROTOCOLS],
+                                index=0 if detected is None else 1 + list(PROTOCOLS).index(detected),
+                                key=f"garment_category_{inference_key}")
+        if selected == "Select category":
+            show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
+            return
+        correction_reason = ""
+        if detected and selected != detected:
+            st.warning("The selected category differs from the suggestion. Record the correction after checking the image.")
+            correction_reason = st.text_input("Category correction reason", max_chars=256,
+                                              key=f"garment_class_override_{inference_key}_{selected}").strip()
+            if not correction_reason:
+                show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
+                return
+        category_method = ("OPERATOR_OVERRIDE" if correction_reason else "MODEL_CONFIRMED" if prediction and detected
+                           else "CONTOUR_CONFIRMED" if detected else "MANUAL")
+        view = st.radio("Visible side", ["Front", "Back"], horizontal=True, key=f"garment_view_{frame_key}")
+        flat = st.checkbox(f"I confirmed the {selected.lower()} category and one fully visible garment, laid flat and upright, with no folds, twists or occlusions.",
+                           key=f"garment_lay_{inference_key}_{selected}_{view}")
+        charts = list(session.scalars(select(GarmentChart).where(
+            GarmentChart.category == selected).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
+        eligible = {chart.id: entries for chart in charts if (entries := eligible_entries(chart))}
+        if not eligible:
+            show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
+            st.info("Approve an effective chart for an active product and SKUs in this category.")
+            return
+        products = {chart.product_id: chart.product for chart in charts if chart.id in eligible}
+        product_id = st.selectbox("Garment product", list(products), key="garment_product",
+                                  format_func=lambda item: f"{products[item].product_name} · {products[item].item_code}")
+        options = {chart.id: chart for chart in charts if chart.product_id == product_id and chart.id in eligible}
+        chart_id = st.selectbox("Approved size chart", list(options), key="garment_chart",
+                                format_func=lambda item: _chart_label(options[item]))
+        chart = options[chart_id]
+        available = {entry.id: entry for entry in eligible[chart_id]}
+        declared_id = st.selectbox("Declared size / SKU", list(available), key="garment_declared",
+                                   format_func=lambda item: f"{available[item].size} · {available[item].sku}")
+        if not flat:
+            show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
+            return
+        declared = available[declared_id]
+        state_signature = hashlib.sha256(repr((inspection_key, selected, chart_id, declared_id, view, flat)).encode()).hexdigest()
+        work = state.get("garment_review")
+        if work is None or work["signature"] != state_signature:
+            for key in list(state.keys()):
+                if key.startswith("garment_mark_"):
+                    del state[key]
+            proposals, warnings = propose_landmarks(outlined, selected, view, chart.protocol, scale.pixels_per_cm,
+                                                    detector=landmark_detector)
+            detected_proposals, named, crop, warning = assemble_model_proposals(
+                outlined, selected, chart.protocol, scale.pixels_per_cm, models.landmarks, view=view)
+            proposals.update(detected_proposals)
+            if warning:
+                warnings.append(warning)
+            work = {"signature": state_signature, "proposals": proposals, "warnings": warnings, "reviews": {},
+                    "named": named, "crop": crop, "events": [], "request_id": uuid4(), "saved_id": None}
+            state.garment_review = work
+        model_review = ModelReviewEvidence(selected, correction_reason, work["named"], work["crop"],
+                                           getattr(models.landmarks, "version", None), models.revision)
+        _review_and_save(session, image, identity, source_type, chart, declared, list(available.values()),
+                         outlined, view, scale, work, category_method, model_review)
+
+
+def _chart_label(chart):
+    meta = chart.metadata_snapshot
+    return (f"{chart.code} v{chart.version} · {meta['brand']} · {meta['style']} · "
+            f"{meta['fit_system']} / {meta['fit_type']} · {meta['customer']}")
+
+
+def _review_and_save(session, image, identity, source_type, chart, declared, entries,
+                     outline, view, scale, work, category_method, model_review):
+    if work["saved_id"]:
+        from database.repositories import InspectionRepository
+        saved = InspectionRepository(session).get(work["saved_id"])
+        if saved:
+            st.success(f"Saved {saved.inspection_number} · {saved.overall_status}")
+            try:
+                pdf_path = generate_inspection_pdf(saved)
+                st.download_button("Download garment inspection PDF", pdf_path.read_bytes(),
+                                   f"{saved.inspection_number}.pdf", "application/pdf")
+            except (OSError, ValueError, LayoutError) as exc:
+                st.warning(f"Inspection saved. PDF generation failed: {exc}")
+        if st.button("Start a new garment inspection"):
+            st.session_state.garment_review = None
+            st.rerun()
+        return
+    st.subheader("Review points of measurement")
+    for warning in work["warnings"]:
+        st.warning(warning)
+    proposals, reviews = work["proposals"], work["reviews"]
+    active = [name for name in chart.protocol if PROTOCOLS[chart.category][name].view in (None, view)]
+    decision, match, evidence = evaluate_garment(chart, declared, outline, view, scale, proposals, reviews,
+                                                flat_confirmed=True, entries=entries, model_review=model_review)
+    controls = st.columns(3)
+    name = controls[0].selectbox("Point of measurement", [None, *active], key="garment_mark_focus",
+                                 format_func=lambda v: v.replace("_", " ").title() if v else "All paths")
+    layers = controls[1].selectbox("Overlay layers", ["All", "Proposed", "Reviewed"], key="garment_mark_layer")
+    detail = controls[2].selectbox("Image detail", ["Fit", "Large"], key="garment_mark_image_size")
+    overlay = garment_overlay(outline, chart.category, decision, evidence, scale, named=work["named"],
+                              focus=name, legend_visible=False, layers=layers)
+    manual = False
+    if name:
+        pom = PROTOCOLS[chart.category][name]
+        settings = chart.protocol[name]
+        proposal = proposals.get(name)
+        st.write(pom.instruction)
+        st.caption(f"{'Required' if settings['required'] else 'Optional'}"
+                   + (f" · Offset {settings['offset_cm']:g} cm" if pom.offset else ""))
+        if proposal:
+            issue = proposal_review_issue(name, pom, proposal)
+            if issue:
+                st.caption(issue)
+            elif st.button("Accept proposed points", key=f"garment_mark_auto_{name}"):
+                _review_event(work, name, Review("AUTO"))
+        if st.button("Mark unavailable", key=f"garment_mark_missing_{name}"):
+            _review_event(work, name, Review("UNAVAILABLE"))
+        manual = st.checkbox("Mark points manually", key=f"garment_mark_manual_{name}")
+    if manual:
+        seam_confirmed = False
+        if pom.path:
+            count = st.number_input("Points along seam", min_value=3, max_value=30, value=5,
+                                    key=f"garment_mark_count_{name}")
+            instruction = f"Trace from {pom.endpoints[0]} to {pom.endpoints[1]} along the visible sewn seam."
+            seam_confirmed = st.checkbox("I can see the sewn seam and traced it along its full length.",
+                                        key=f"garment_mark_seam_{name}")
+        elif pom.offset:
+            count = 3
+            offset = settings["offset_cm"]
+            pixels = scale.pixels_per_cm
+            shift = f" ({offset * pixels:.1f} px)" if pixels is not None else ""
+            instruction = (f"Mark {OFFSET_REFERENCES[name]} first, then mark both endpoints "
+                           f"{offset:g} cm{shift} {'above' if name == 'body_waist_width' else 'below'} that point.")
+        else:
+            count = 2
+            instruction = f"Mark {pom.endpoints[0]}, then {pom.endpoints[1]}."
+        points = collect_points(overlay, f"garment_mark_points_{name}", int(count), instruction,
+                                inline_coordinates=True, max_width=1400 if detail == "Large" else 860)
+        if st.button("Apply manual points", key=f"garment_mark_apply_{name}",
+                     disabled=len(points) != count or (pom.path and not seam_confirmed)):
+            _review_event(work, name, Review("MANUAL", tuple(points[1:] if pom.offset else points),
+                                             points[0] if pom.offset else None, seam_confirmed))
+    elif detail == "Large":
+        st.image(overlay[:, :, ::-1], caption="Garment landmarks and measurement paths", width=min(overlay.shape[1], 1400))
+    else:
+        show_bgr(overlay, "Garment landmarks and measurement paths")
+    if name:
+        row = evidence[name]
+        landmarks = row["landmarks"] or row["proposed_landmarks"]
+        present = {item["name"] for item in landmarks}
+        st.caption("Endpoints · " + " · ".join(f"{point}: {'placed' if point in present else 'missing'}"
+                                                  for point in PROTOCOLS[chart.category][name].endpoints))
+    if work["named"]:
+        with st.expander("Named model landmarks"):
+            st.dataframe([{"Landmark": key, "X (px)": item.xy[0], "Y (px)": item.xy[1], "Score": item.score}
+                          for key, item in work["named"].items()], hide_index=True, use_container_width=True)
+    st.dataframe([
+        {"POM": d.dimension_name, "Required": d.required, "Actual (cm)": d.actual_cm, "Target (cm)": d.target_cm,
+         "Lower limit (cm)": d.lower_limit_cm, "Upper limit (cm)": d.upper_limit_cm,
+         "Deviation (cm)": d.signed_deviation_cm, "Result": d.status, "Method": d.measurement_source,
+         "Review": evidence[d.dimension_name]["status"], "Reason": evidence[d.dimension_name]["reason"]}
+        for d in decision.dimensions], hide_index=True, use_container_width=True)
+    st.write(f"Declared size **{declared.size}** · Inspection **{decision.overall_status}**")
+    st.write(f"Suggested size **{match.suggested_size or '—'}** · **{match.status}**")
+    st.caption(match.reason)
+    if match.ranking:
+        with st.expander("Size ranking"):
+            st.caption("Eligible sizes come first. Score is the mean absolute deviation divided by the applicable tolerance. For a zero tolerance the target is the divisor.")
+            st.dataframe(match.ranking, hide_index=True, use_container_width=True)
+    with st.form("garment_save"):
+        operator = st.text_input("Inspection operator")
+        batch = st.text_input("Garment batch (optional)")
+        save = st.form_submit_button("Save garment inspection", type="primary")
+    if not save:
+        return
+    captured = st.session_state.get("capture_timestamp")
+    try:
+        record = save_garment(
+            session, chart=chart, declared=declared, original=image, outline=outline, view=view, scale=scale,
+            proposals=proposals, reviews=reviews, flat_confirmed=True, operator=operator, batch=batch,
+            source=identity[0] or "frame", camera_id=identity[1], source_type=source_type,
+            captured_at=datetime.fromtimestamp(captured, timezone.utc) if captured else None,
+            request_id=work["request_id"], corrections=work["events"],
+            category_method=category_method, warnings=work["warnings"], model_review=model_review)
+    except (ValueError, RepositoryError, OSError, IntegrityError, VisionError) as exc:
+        st.error(str(exc))
+        return
+    work["saved_id"] = record.id
+    st.rerun()
+
+
+def _review_event(work, name, review):
+    previous = work["reviews"].get(name)
+    work["events"].append({"dimension": name, "at": datetime.now(timezone.utc).isoformat(),
+                           "previous": asdict(previous) if previous else None, "new": asdict(review)})
+    work["reviews"][name] = review
+    st.rerun()
+
+
+def render_garment_analytics(session, start, end):
+    st.subheader("Garment inspection analytics")
+    query = select(Inspection.id, Inspection.batch_number, Inspection.overall_status, GarmentInspectionEvidence).join(
+        GarmentInspectionEvidence, Inspection.id == GarmentInspectionEvidence.inspection_id).where(
+        Inspection.inspection_datetime.between(start, end))
+    records = list(session.execute(query))
+    if not records:
+        st.caption("No garment inspections in this date range.")
+        return
+    batches = sorted({row.batch_number for row in records if row.batch_number})
+    batch = st.selectbox("Garment batch filter", [None, *batches], format_func=lambda v: v or "All batches")
+    if batch is not None:
+        records = [row for row in records if row.batch_number == batch]
+    category_counts = defaultdict(Counter)
+    size_counts = defaultdict(Counter)
+    corrected = missing = 0
+    ids = []
+    for inspection_id, _, status, garment in records:
+        ids.append(inspection_id)
+        category_counts[garment.category][status] += 1
+        chart = garment.snapshot["chart"]
+        size_counts[(garment.category, f"{chart['code']} v{chart['version']} (#{garment.chart_id})",
+                     garment.declared_size)][status] += 1
+        poms = garment.snapshot["measurements"].values()
+        corrected += any(event["new"]["method"] == "MANUAL" and (
+            garment.snapshot["measurements"][event["dimension"]]["proposed_landmarks"] or event["previous"])
+                         for event in garment.snapshot["corrections"])
+        missing += any(item["required"] and item["status"] in {"MISSING", "WITHHELD", "UNREVIEWED", "INVALID"}
+                       for item in poms)
+    total = len(records)
+    incomplete = sum(counts["INCOMPLETE"] for counts in category_counts.values())
+    for column, label, count in zip(st.columns(3),
+                                    ("Manually corrected", "Required landmarks missing", "Inconclusive"),
+                                    (corrected, missing, incomplete)):
+        column.metric(label, f"{100 * count / total:.1f}%", help=f"{count} of {total} garment inspections")
+
+    def rates(counter):
+        count = counter.total()
+        return {"Count": count, "Pass rate (%)": round(100 * counter["PASS"] / count, 1),
+                "Fail rate (%)": round(100 * counter["FAIL"] / count, 1), "Incomplete": counter["INCOMPLETE"]}
+
+    st.dataframe([{"Category": category, **rates(counts)} for category, counts in sorted(category_counts.items())],
+                 hide_index=True, use_container_width=True)
+    st.dataframe([{"Category": category, "Chart": chart, "Declared size": size, **rates(counts)}
+                  for (category, chart, size), counts in sorted(size_counts.items())],
+                 hide_index=True, use_container_width=True)
+    dimensions = defaultdict(list)
+    measurement_query = select(InspectionMeasurement).join(
+        Inspection, Inspection.id == InspectionMeasurement.inspection_id).join(
+        GarmentInspectionEvidence, Inspection.id == GarmentInspectionEvidence.inspection_id).where(
+        Inspection.inspection_datetime.between(start, end))
+    if batch is not None:
+        measurement_query = measurement_query.where(Inspection.batch_number == batch)
+    for measurement in session.scalars(measurement_query):
+        dimensions[measurement.dimension_name].append(measurement)
+    rows = []
+    for name, items in dimensions.items():
+        deviations = [item.signed_deviation_cm for item in items if item.signed_deviation_cm is not None]
+        rows.append({"POM": name, "Failures": sum(item.status == "FAIL" for item in items),
+                     "Unavailable": sum(item.status == "UNAVAILABLE" for item in items),
+                     "Mean signed deviation (cm)": sum(deviations) / len(deviations) if deviations else None,
+                     "Mean absolute deviation (cm)": sum(map(abs, deviations)) / len(deviations) if deviations else None})
+    st.dataframe(sorted(rows, key=lambda row: (-row["Failures"], row["POM"])),
+                 hide_index=True, use_container_width=True)

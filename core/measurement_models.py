@@ -157,6 +157,8 @@ class CalibrationProfile:
     perspective_corrected: bool
     notes: str = ""
     schema_version: int = SCHEMA_VERSION
+    reference_exclusion_points: list[tuple[float, float]] | None = None
+    exclude_reference_object: bool = False
 
     def scale_length(self, pixels: float) -> float | None:
         if not self.valid or not self.pixels_per_cm or pixels < 0:
@@ -209,7 +211,7 @@ class GeometryReport:
     """Planar measurements for one selected outline.
 
     Area, perimeter, and equivalent diameter are raster approximations.
-    Length and width come from the axis-aligned box and the rotated box.
+    Length and width come from bounding boxes and, when fitted, four outline edges.
     No thickness, volume, or depth is reported.
     """
 
@@ -237,6 +239,7 @@ class GeometryReport:
     perspective_corrected: bool
     calibrated: bool
     notes: list[str] = field(default_factory=list)
+    outline_corners: list[tuple[float, float]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)

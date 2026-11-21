@@ -16,7 +16,7 @@ from core.calibration import calibrate_rectangle, calibrate_two_point, rectify
 from core.errors import VisionError
 from core.garment_measurement import estimate_garment, measure_manual
 from core.geometry import area, axis_aligned_box, euclidean, perimeter, rotated_box
-from core.measurement_models import UNCALIBRATED_BANNER
+from core.measurement_models import UNCALIBRATED_BANNER, SegmentationParams
 from core.pipeline import distance_measurement, inspect_frame, measure_geometry
 from core.segmentation import segment
 from tests.synthetic_images import (
@@ -45,6 +45,20 @@ def test_two_point_scale_converts_pixels_to_centimetres():
     assert profile.scale_area(400) == pytest.approx(1.0)
     assert profile.camera_id == "test-cam"
     assert profile.method == "two_point"
+
+
+def test_reference_outline_is_excluded_only_when_requested():
+    image, _ = rectangle_scene()
+    points = ((80, 60), (279, 60))
+    profile = calibrate_two_point(*points, 20, image_size=(400, 300), exclude_reference_object=True)
+    _, result = inspect_frame(image, crisp_params(), profile, source_name="reference-only", camera_id=None)
+    assert result.segmentation.status.value == "no_object"
+    assert result.geometry is None
+    assert "Only the calibration reference" in result.segmentation.message
+    profile = calibrate_two_point(*points, 20, image_size=(400, 300))
+    _, result = inspect_frame(image, crisp_params(), profile, source_name="known-feature", camera_id=None)
+    assert result.geometry.rotated_length_cm == pytest.approx(20.0, abs=0.2)
+    assert result.geometry.rotated_width_cm == pytest.approx(20 * 99 / 199, abs=0.2)
 
 
 def test_axis_aligned_rectangle_matches_known_pixel_size():
@@ -82,6 +96,15 @@ def test_rotated_rectangle_length_width_and_orientation():
     geometry = measure_geometry(result, None)
     assert geometry.rotated_length_cm is None
     assert UNCALIBRATED_BANNER in geometry.notes[0]
+
+
+def test_small_object_above_area_filter_keeps_its_contrast():
+    image = np.full((480, 640, 3), 240, dtype=np.uint8)
+    cv2.rectangle(image, (220, 150), (255, 180), (20, 20, 20), cv2.FILLED)
+    _, bundle = inspect_frame(image, SegmentationParams(), None, source_name="small-object", camera_id=None)
+    assert bundle.segmentation.accuracy_claim, bundle.segmentation.message
+    assert bundle.geometry.rotated_length_px == pytest.approx(35, abs=1)
+    assert bundle.geometry.rotated_width_px == pytest.approx(30, abs=1)
 
 
 def test_circle_area_perimeter_and_equivalent_diameter():

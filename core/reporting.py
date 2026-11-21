@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 import io
 import logging
-from datetime import datetime
+from tempfile import NamedTemporaryFile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -45,8 +47,10 @@ def generate_inspection_pdf(
         dest_path = Path(output_path)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    garment = inspection.garment_evidence
+    document_buffer = io.BytesIO() if garment else None
     doc = SimpleDocTemplate(
-        str(dest_path),
+        document_buffer if document_buffer is not None else str(dest_path),
         pagesize=letter,
         leftMargin=36,
         rightMargin=36,
@@ -102,7 +106,7 @@ def generate_inspection_pdf(
     story.append(Paragraph("AI Vision Measurement & Size Inspection Report", title_style))
     story.append(
         Paragraph(
-            f"Inspection Certificate · Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}",
+            f"Inspection Certificate - Generated on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
             subtitle_style,
         )
     )
@@ -110,12 +114,18 @@ def generate_inspection_pdf(
 
     # 2. Overall Status Badge and Key Info Block
     status = inspection.overall_status
-    status_bg = "#16a34a" if status == "PASS" else ("#dc2626" if status == "FAIL" else "#d97706")
+    status_bg = "#166534" if status == "PASS" else ("#b91c1c" if status == "FAIL" else "#92400e")
     score_display = (
         f"{inspection.compliance_score:.1f}%"
         if inspection.compliance_score is not None
         else "N/A"
     )
+    product_snapshot = garment.snapshot["product"] if garment else None
+    product = inspection.product_variant.product
+    product_name = product_snapshot["name"] if product_snapshot else product.product_name
+    product_code = product_snapshot["code"] if product_snapshot else product.item_code
+    variant_size = garment.declared_size if garment else inspection.product_variant.size
+    variant_sku = product_snapshot["sku"] if product_snapshot else inspection.product_variant.SKU
 
     meta_data = [
         [
@@ -128,32 +138,32 @@ def generate_inspection_pdf(
             Paragraph("<b>Date / Time:</b>", normal_style),
             Paragraph(inspection.inspection_datetime.strftime("%Y-%m-%d %H:%M:%S"), normal_style),
             Paragraph("<b>Operator:</b>", normal_style),
-            Paragraph(inspection.operator_name or "Unknown", normal_style),
+            Paragraph(escape(inspection.operator_name or "Unknown"), normal_style),
         ],
         [
             Paragraph("<b>Product:</b>", normal_style),
             Paragraph(
-                f"{inspection.product_variant.product.product_name} ({inspection.product_variant.product.item_code})",
+                escape(f"{product_name} ({product_code})"),
                 normal_style,
             ),
             Paragraph("<b>Size / SKU:</b>", normal_style),
-            Paragraph(f"{inspection.product_variant.size} · SKU: {inspection.product_variant.SKU}", normal_style),
+            Paragraph(escape(f"{variant_size} | SKU: {variant_sku}"), normal_style),
         ],
         [
             Paragraph("<b>Specification:</b>", normal_style),
             Paragraph(
-                f"{inspection.specification.standard_name} (Rev {inspection.specification.revision})",
+                escape(f"{inspection.specification.standard_name} (Rev {inspection.specification.revision})"),
                 normal_style,
             ),
             Paragraph("<b>Customer:</b>", normal_style),
             Paragraph(
-                inspection.specification.customer.name if inspection.specification.customer else "Internal Standard",
+                escape(inspection.specification.customer.name if inspection.specification.customer else "Internal Standard"),
                 normal_style,
             ),
         ],
         [
             Paragraph("<b>Batch Number:</b>", normal_style),
-            Paragraph(inspection.batch_number or "N/A", normal_style),
+            Paragraph(escape(inspection.batch_number or "N/A"), normal_style),
             Paragraph("<b>Production Order:</b>", normal_style),
             Paragraph(inspection.production_order or "N/A", normal_style),
         ],
@@ -194,6 +204,32 @@ def generate_inspection_pdf(
     )
     story.append(meta_table)
     story.append(Spacer(1, 10))
+    if garment is not None:
+        snapshot = garment.snapshot
+        chart = snapshot["chart"]
+        story.append(Paragraph("Garment Inspection", section_style))
+        summary = [
+            f"{garment.category} | {snapshot['view']} | Declared size {garment.declared_size} | "
+            f"Suggested size {garment.suggested_size or 'Unavailable'} | {garment.match_status}",
+            f"Chart #{garment.chart_id} {chart['code']} v{chart['version']} | {chart['style']} | "
+            f"{chart['brand']} / {chart['manufacturer']} / {chart['customer']} | {chart['fit_system']} / {chart['fit_type']}",
+            f"Protocol {chart['protocol_version']} | Effective {chart['effective_date']} | Approved by {chart['approved_by']}",
+            f"{snapshot['calibration_verification']} | {snapshot['calibration_reason']}",
+            f"Source {snapshot['source']} | Segmentation {snapshot['segmentation_version']} | {snapshot['coordinate_space']}",
+            snapshot["match"]["reason"],
+        ]
+        for line in summary:
+            story.append(Paragraph(escape(line), normal_style))
+        if chart.get("manufacturer_review"):
+            story.append(Paragraph(escape(f"Manufacturer review: {chart['manufacturer_review']}"), normal_style))
+        model = snapshot.get("model_evidence") or {}
+        prediction = model.get("prediction")
+        if prediction:
+            score = f" ({prediction['score']:.3g} {prediction['score_kind']})" if prediction.get("score") is not None else ""
+            story.append(Paragraph(escape(f"Model label: {prediction.get('subtype') or 'Unavailable'}{score}. "
+                                          f"Confirmed: {model['confirmed_category']}."), normal_style))
+        if model.get("category_override_reason"):
+            story.append(Paragraph(escape(f"Operator category correction: {model['category_override_reason']}"), normal_style))
 
     # 3. Measurement Comparison Table
     story.append(Paragraph("Dimensional Measurement & Tolerance Evaluation", section_style))
@@ -213,7 +249,7 @@ def generate_inspection_pdf(
 
     for m in inspection.measurements:
         m_status = m.status
-        color_code = "#16a34a" if m_status == "PASS" else ("#dc2626" if m_status == "FAIL" else "#d97706")
+        color_code = "#166534" if m_status == "PASS" else ("#b91c1c" if m_status == "FAIL" else "#92400e")
         unit = "cm²" if getattr(m, "unit", "cm") == "cm2" else (getattr(m, "unit", "cm") or "cm")
         act_text = f"{m.actual_cm:.2f} {unit}" if m.actual_cm is not None else "N/A"
         dev_text = f"{m.signed_deviation_cm:+.2f} {unit}" if m.signed_deviation_cm is not None else "N/A"
@@ -231,7 +267,7 @@ def generate_inspection_pdf(
             ]
         )
 
-    meas_table = Table(table_data, colWidths=[110, 55, 55, 55, 65, 65, 65, 70])
+    meas_table = Table(table_data, colWidths=[106, 55, 55, 55, 62, 62, 60, 85], repeatRows=1)
     meas_table.setStyle(
         TableStyle(
             [
@@ -263,14 +299,42 @@ def generate_inspection_pdf(
             annotated_path = p
 
     if annotated_path:
-        story.append(Paragraph("Visual Inspection Evidence", section_style))
+        evidence_heading = Paragraph("Visual Inspection Evidence", section_style)
         try:
-            # Scale image maintaining aspect ratio to fit page width (max 520 pt width, max 280 pt height)
-            img = Image(str(annotated_path), width=480, height=260)
-            story.append(KeepTogether([img, Spacer(1, 8)]))
+            img = Image(str(annotated_path), width=520, height=330 if garment else 260, kind="proportional")
+            story.append(KeepTogether([evidence_heading, img, Spacer(1, 8)]))
         except Exception as exc:
             logger.warning("Could not render image into PDF: %s", exc)
+            story.append(evidence_heading)
             story.append(Paragraph(f"[Image file available on disk: {annotated_path.name}]", normal_style))
+
+    if garment is not None:
+        story.append(Paragraph("Points of Measurement and Review", section_style))
+        for name, row in garment.snapshot["measurements"].items():
+            required = "Required" if row["required"] else "Optional"
+            offset = f" | Offset {row['offset_cm']:g} cm" if row["offset_cm"] is not None else ""
+            story.append(Paragraph(escape(f"{name} | {required} | {row['basis']} | {row['status']}{offset}"), bold_style))
+            story.append(Paragraph(escape(row["instruction"]), normal_style))
+            if row["reason"]:
+                story.append(Paragraph(escape(row["reason"]), normal_style))
+            for label, landmarks in (("Proposed", row["proposed_landmarks"]), ("Reviewed", row["landmarks"])):
+                if landmarks:
+                    coordinates = ", ".join(f"{p['name']} ({p['x']:.1f}, {p['y']:.1f}) {p['method']}" + (
+                        f" score {p['confidence']:.3g}" if p["confidence"] is not None else "") for p in landmarks)
+                    story.append(Paragraph(escape(f"{label}: {coordinates}"), normal_style))
+            anchor = row.get("manual_offset_reference")
+            if anchor:
+                story.append(Paragraph(escape(f"Manual reference: ({anchor['x']:.1f}, {anchor['y']:.1f})"), normal_style))
+            if row["proposal_provider"]:
+                story.append(Paragraph(escape(f"Landmark provider: {row['proposal_provider']}"), normal_style))
+            if row.get("accepted_evidence"):
+                story.append(Paragraph(escape(f"Accepted evidence: {row['accepted_evidence']}"), normal_style))
+        if garment.snapshot["corrections"]:
+            story.append(Paragraph("Operator Review History", section_style))
+            for event in garment.snapshot["corrections"]:
+                previous = event["previous"]["method"] if event["previous"] else "UNREVIEWED"
+                story.append(Paragraph(escape(f"{event['at']} | {event['dimension']} | "
+                                              f"{previous} to {event['new']['method']}"), normal_style))
 
     # 5. Inspector Comments & Technical Limitations
     story.append(Paragraph("Quality Notes & Inspection Scope", section_style))
@@ -284,8 +348,8 @@ def generate_inspection_pdf(
     )
 
     notes_data = [
-        [Paragraph(f"<b>Inspector Comments:</b> {comments_text}", normal_style)],
-        [Paragraph(f"<b>Diagnostic Notes:</b> {quality_text}", normal_style)],
+        [Paragraph(f"<b>Inspector Comments:</b> {escape(comments_text)}", normal_style)],
+        [Paragraph(f"<b>Diagnostic Notes:</b> {escape(quality_text)}", normal_style)],
         [Paragraph(limitations, normal_style)],
     ]
     notes_table = Table(notes_data, colWidths=[540])
@@ -304,7 +368,28 @@ def generate_inspection_pdf(
     )
     story.append(notes_table)
 
-    doc.build(story)
+    if document_buffer is None:
+        doc.build(story)
+    else:
+        def footer(canvas, document):
+            canvas.setFont("Helvetica", 8)
+            canvas.setFillColor(colors.HexColor("#475569"))
+            canvas.drawString(42, 20, inspection.inspection_number)
+            canvas.drawRightString(570, 20, f"Page {document.page}")
+
+        doc.build(story, onFirstPage=footer, onLaterPages=footer)
+        with NamedTemporaryFile(dir=dest_path.parent, suffix=".pdf", delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write(document_buffer.getbuffer())
+            except OSError:
+                handle.close()
+                temporary.unlink(missing_ok=True)
+                raise
+        try:
+            temporary.replace(dest_path)
+        finally:
+            temporary.unlink(missing_ok=True)
     return dest_path
 
 

@@ -67,7 +67,10 @@ def _draw_calibration(canvas: np.ndarray, calibration: CalibrationProfile) -> No
         out_w, out_h = calibration.output_size
         if width != out_w or height != out_h:
             return
-        points = [(0.0, 0.0), (out_w - 1.0, 0.0), (out_w - 1.0, out_h - 1.0), (0.0, out_h - 1.0)]
+        if not calibration.reference_points or calibration.homography is None:
+            return
+        reference = np.asarray(calibration.reference_points, dtype=np.float64).reshape(-1, 1, 2)
+        points = cv2.perspectiveTransform(reference, np.asarray(calibration.homography)).reshape(-1, 2)
     else:
         points = calibration.reference_points
     colour = (180, 40, 180)

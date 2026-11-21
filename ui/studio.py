@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+from dataclasses import replace
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
@@ -15,7 +16,8 @@ import streamlit as st
 
 from config.settings import PROJECT_ROOT
 from core.annotation import AnnotationOptions, annotate
-from core.calibration import aruco_available, calibrate_aruco, calibrate_fixed_table, calibrate_grid, calibrate_rectangle, calibrate_two_point
+from core.calibration import aruco_available, calibrate_aruco, calibrate_grid, calibrate_rectangle, calibrate_two_point
+from core.calibration_target import TARGET_SOURCE, detect_printed_target, printable_target_pdf
 from core.calibration_provenance import (
     clear_station_provenance,
     frame_identity,
@@ -33,9 +35,8 @@ from core.garment_measurement import GARMENT_FIELDS, measure_manual
 from core.image_processing import ALLOWED_VIDEO_EXTENSIONS, encode_png, load_image_bytes, validate_image, write_png
 from core.inspection_overlay import render_inspection_overlay
 from core.inspection_service import execute_and_record_inspection
-from core.measurement_models import UNCALIBRATED_BANNER, SegmentationParams
-from core.persistence import save_profile
-from core.pipeline import distance_measurement, inspect_frame
+from core.measurement_models import SegmentationParams
+from core.pipeline import distance_measurement, inspect_frame, prepare_working_image
 from database.engine import get_db_session, init_db
 from database.repositories import (
     InspectionRepository,
@@ -44,88 +45,70 @@ from database.repositories import (
     SpecificationRepository,
     StationRepository,
 )
-from database.models import StationCalibrationProfile
-from ui.components import collect_points, format_measurement, guard, measurement_table, show_bgr
+from ui.components import collect_points, format_measurement, guard, measurement_table, reset_points, show_bgr
+from ui.garment import render_garment_inspection
 from ui.styles import banner
+
+A4_DIMENSIONS_CM = (29.7, 21.0)
 
 
 def render_studio() -> None:
     st.title("Measurement studio")
-    st.caption("Load a frame, calibrate the plane, then process. A capture is not measured until you ask.")
-    status = st.empty()
-    capture, calibrate, segment_tab, measure_tab, garment_tab, review, qc_tab = st.tabs(
-        ["1. Capture", "2. Calibrate", "3. Segment", "4. Measure", "5. Garment", "6. Review", "7. Quality Inspection"]
+    st.caption("Add a photo to measure an object or the distance between two points.")
+    capture, calibrate, measure_tab, review, qc_tab, garment_tab = st.tabs(
+        ["Capture", "Calibrate", "Measure", "Review & export", "Quality inspection", "Garment inspection"]
     )
     with capture:
-        _capture_tab()
+        capture_result = _capture_tab()
     with calibrate:
         _calibrate_tab()
-    with segment_tab:
-        _segment_tab()
     with measure_tab:
-        _measure_tab()
-    with garment_tab:
-        _garment_tab()
+        image = st.session_state.get("captured_bgr")
+        if image is None:
+            st.info("Add a photo in Capture to start measuring.")
+        else:
+            mode = st.radio("Measurement", ["Object outline", "Two-point distance"],
+                            key="measurement_mode", horizontal=True)
+            if mode == "Two-point distance":
+                _measure_point_distance(image)
+            else:
+                _measurement_controls()
+                _measurement_results()
+    with capture_result.container():
+        _capture_preview()
     with review:
         _review_tab()
     with qc_tab:
         _quality_inspection_tab()
-    with status.container():
-        _status_row()
+    with garment_tab:
+        image = st.session_state.get("captured_bgr")
+        identity = _current_frame_identity(image) if image is not None else None
+        render_garment_inspection(image, identity, _outline_params(st.session_state.settings, min_area_ratio=0.002))
 
 
-def _status_row() -> None:
-    image = st.session_state.get("captured_bgr")
-    calibration = st.session_state.get("calibration")
-    inspection = st.session_state.get("inspection")
-    cols = st.columns(4)
-    cols[0].metric("Frame", "Loaded" if image is not None else "None")
-    if image is not None:
-        captured = st.session_state.get("capture_timestamp")
-        captured_text = datetime.fromtimestamp(captured, tz=timezone.utc).isoformat(timespec="seconds") if captured else "timestamp unavailable"
-        cols[0].caption(
-            f"{image.shape[1]}×{image.shape[0]} · {st.session_state.get('capture_source_type', 'unknown')} · "
-            f"camera {st.session_state.get('camera_id') or 'n/a'} · {captured_text}"
-        )
-    if calibration is not None and calibration.valid:
-        cols[1].metric("Calibration", calibration.method)
-        cols[1].caption(f"{calibration.pixels_per_cm:.2f} px/cm")
-    else:
-        cols[1].metric("Calibration", UNCALIBRATED_BANNER)
-    if inspection is None:
-        cols[2].metric("Segmentation", "Not run")
-    else:
-        cols[2].metric("Segmentation", inspection.segmentation.status.value)
-        cols[2].caption("Accepted" if inspection.segmentation.accuracy_claim else "Not accepted as accurate")
-    cols[3].metric("Centimetres", "Available" if calibration is not None and calibration.valid else "Hidden")
-
-
-def _capture_tab() -> None:
+def _capture_tab():
     settings = st.session_state.settings
-    st.selectbox(
-        "Inspection object category",
-        ["sportswear", "garment", "packaging", "manufacturing", "agriculture", "custom"],
-        key="inspection_object_category",
-        help="Controls garment-only landmark tools. The selected product's stored category is authoritative when saving a QC inspection.",
+    upload = st.file_uploader(
+        "Upload a photo to measure it", type=["png", "jpg", "jpeg"], key="measurement_photo",
+        on_change=lambda: st.session_state.update(photo_upload_changed=True),
     )
-    st.subheader("Photograph")
-    upload = st.file_uploader("PNG, JPG, or JPEG", type=["png", "jpg", "jpeg"])
-    if upload is not None and st.button("Use uploaded photograph", type="primary"):
-        payload = upload.getvalue()
-
-        def _load():
-            return load_image_bytes(
-                payload,
-                upload.name,
+    if st.session_state.pop("photo_upload_changed", False):
+        if upload is None:
+            if st.session_state.get("capture_source_type") == "image_upload":
+                store_captured_frame(None, None, None, None)
+        else:
+            image = guard(lambda: load_image_bytes(
+                upload.getvalue(), upload.name,
                 max_bytes=settings.max_upload_bytes(),
                 min_edge=settings.min_edge,
                 max_edge=settings.max_edge,
-            )
-
-        image = guard(_load)
-        if image is not None:
-            _store_frame(image, upload.name, f"upload:{upload.name}")
-            st.success("Photograph stored. It has not been measured yet.")
+            ))
+            if image is not None:
+                store_captured_frame(image, upload.name, f"upload:{upload.name}", "image_upload")
+                _measure_current_frame(_outline_params(settings))
+            elif st.session_state.get("capture_source_type") == "image_upload":
+                store_captured_frame(None, None, None, None)
+    preview = st.empty()
     st.subheader("Browser camera")
     snapshot = st.camera_input("Take a snapshot in the browser")
     if snapshot is not None and st.button("Use browser snapshot"):
@@ -139,8 +122,27 @@ def _capture_tab() -> None:
             )
         )
         if image is not None:
-            _store_frame(image, "browser-snapshot.jpg", settings.camera_name)
-            st.success("Snapshot stored. Process it from the Segment tab.")
+            store_captured_frame(image, "browser-snapshot.jpg", settings.camera_name, "browser_camera")
+            st.success("Photo ready. Open Calibrate or Measure.")
+    with st.expander("Other capture sources"):
+        _other_capture_sources()
+    return preview
+
+
+def _capture_preview() -> None:
+    image = st.session_state.get("captured_bgr")
+    if image is None:
+        return
+    inspection = st.session_state.get("inspection")
+    if inspection is not None and st.session_state.get("capture_source_type") == "image_upload":
+        _show_outline_result(inspection, st.session_state.working_bgr)
+        if inspection.geometry is not None:
+            return
+    show_bgr(image, f"{st.session_state.get('source_name', '')} · {image.shape[1]}×{image.shape[0]} · Source ID {st.session_state.get('camera_id')}")
+
+
+def _other_capture_sources() -> None:
+    settings = st.session_state.settings
     st.subheader("Local webcam")
     st.caption("If this camera cannot be opened, upload remains available. One frame is grabbed and the camera is released.")
     if st.button("Grab one webcam frame"):
@@ -150,7 +152,7 @@ def _capture_tab() -> None:
                 lambda: validate_image(image, min_edge=settings.min_edge, max_edge=settings.max_edge)
             )
             if checked is not None:
-                _store_frame(checked, f"webcam-{settings.camera_index}", f"{settings.camera_name}:{settings.camera_index}")
+                store_captured_frame(checked, f"webcam-{settings.camera_index}", f"{settings.camera_name}:{settings.camera_index}", "local_webcam")
                 st.success("Webcam frame stored. It has not been measured yet.")
     st.subheader("Private-network RTSP/HTTP camera")
     st.caption("Only private, loopback, link-local or .local camera hosts are allowed. Public hosts and embedded credentials are refused. One-shot and 2-second periodic snapshots use a bounded read timeout.")
@@ -160,7 +162,7 @@ def _capture_tab() -> None:
         try:
             raw_frame, camera_id = capture_remote_stream_frame(stream_url)
             checked = validate_image(raw_frame, min_edge=settings.min_edge, max_edge=settings.max_edge)
-            _store_frame(checked, f"remote-stream:{camera_id}", camera_id)
+            store_captured_frame(checked, f"remote-stream:{camera_id}", camera_id, "remote_camera")
             st.success("One frame captured. Review and process it when ready; the stream was released.")
         except VisionError as exc:
             st.warning(exc.message)
@@ -198,9 +200,9 @@ def _capture_tab() -> None:
                             lambda: validate_image(frame, min_edge=settings.min_edge, max_edge=settings.max_edge)
                         )
                         if checked is not None:
-                            _store_frame(checked, f"{video.name}#frame{index}", f"video:{video.name}")
+                            store_captured_frame(checked, f"{video.name}#frame{index}", f"video:{video.name}", "video_frame")
                             st.success(f"Stored frame {index}. Process it when you are ready.")
-    if st.session_state.get("capture_source_type", "").startswith("frigate"):
+    if (st.session_state.get("capture_source_type") or "").startswith("frigate"):
         st.caption(f"Frigate source · camera {st.session_state.get('camera_id')} · captured {st.session_state.get('capture_timestamp')}")
     reference_path = st.session_state.get("shape_reference_path")
     if reference_path and Path(reference_path).is_file():
@@ -220,60 +222,87 @@ def _capture_tab() -> None:
                 )
             )
             if image is not None:
-                _store_frame(image, choice.name, "sample")
+                store_captured_frame(image, choice.name, "sample", "synthetic")
                 st.success("Sample loaded. These images are synthetic, not a real garment inspection.")
-    image = st.session_state.get("captured_bgr")
-    if image is not None:
-        show_bgr(image, f"Captured frame · {st.session_state.get('source_name', '')}")
 
 
 def _calibrate_tab() -> None:
     image = st.session_state.get("captured_bgr")
+    target_available = aruco_available()
     if image is None:
-        st.info("Capture a frame first. Calibration points are placed on that photograph.")
+        if target_available:
+            _printed_target_download()
+        st.info("Add a photo in Capture to calibrate.")
         return
-    _load_station_profile(image)
+    manual_methods = ["ArUco marker"] if target_available else []
+    manual_methods += ["Calibration grid", "Manual scale from known length", "Known rectangle"]
+    methods = (["Printed target (automatic)", *manual_methods, "Saved station"] if target_available
+               else ["Saved station", *manual_methods])
+    method = st.radio("Calibration method", methods, key="calibration_method", horizontal=True)
+    _load_station_profile(image, show_controls=method == "Saved station")
+    _auto_calibrate_printed_target(image)
+    if method == "Printed target (automatic)":
+        _printed_target_download()
+    elif method in manual_methods:
+        _manual_calibration(image, method)
+    if st.session_state.get("calibration") is not None and st.button("Clear active calibration"):
+        mark_calibration_cleared(st.session_state, _current_frame_identity(image))
+        _clear_measurements()
+    cached = st.session_state.get("printed_target_detection")
+    identity = _current_frame_identity(image)
+    if (st.session_state.get("station_profile_cleared_frame") == identity
+            and cached is not None and cached[0] == identity and cached[1] is not None):
+        if st.button("Restore printed-target calibration"):
+            _apply_profile(cached[1])
+    _show_active_calibration(image)
+
+
+def _manual_calibration(image, method: str) -> None:
     settings = st.session_state.settings
     camera_id = st.session_state.get("camera_id") or settings.camera_name
-    frame_identity = _current_frame_identity(image)
-    if st.session_state.get("manual_reference_input_frame") != frame_identity:
+    identity = _current_frame_identity(image)
+    if st.session_state.get("manual_reference_input_frame") != identity:
         for key in ("manual_two_point_length_cm", "manual_rectangle_width_cm", "manual_rectangle_height_cm",
                     "manual_grid_spacing_cm", "manual_aruco_size_cm"):
             st.session_state[key] = 0.0
         st.session_state.manual_two_point_length_confirmed = False
-        st.session_state.manual_reference_input_frame = frame_identity
-    method = st.radio(
-        "Method",
-        ["Two-point reference", "Known rectangle", "Fixed table", "Calibration grid", "ArUco marker"],
-        horizontal=True,
-    )
+        st.session_state.manual_two_point_exclude_reference = True
+        st.session_state.manual_reference_input_frame = identity
     size = (int(image.shape[1]), int(image.shape[0]))
-    if method == "Two-point reference":
+    if method == "Manual scale from known length":
         points = collect_points(
             image,
             "two_point",
             2,
-            "Click the two ends of a known straight length that lies on the same plane as the object.",
+            "Select both ends of a known span on the same plane as the object.",
         )
-        st.caption("Enter the real physical distance between the two calibration points. This is NOT the length of the unknown object you want to measure.")
-        distance = st.number_input("Known length (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_two_point_length_cm")
+        if len(points) == 2:
+            st.caption(f"Selected reference span · {math.dist(*points):.1f} px")
+        st.caption("Enter the real physical distance between the two calibration points.")
+        distance = st.number_input("Known length (cm)", min_value=0.0, step=0.1, key="manual_two_point_length_cm")
+        st.session_state.setdefault("manual_two_point_exclude_reference", True)
+        exclude_reference = st.checkbox(
+            "Reference is a separate object", key="manual_two_point_exclude_reference",
+            help="When both points belong to one outline, exclude that reference object from measurement. Clear this option to use a known feature on the object you want to measure.",
+        )
         confirmed = st.checkbox("I measured this reference distance independently and confirm its value.", key="manual_two_point_length_confirmed")
         valid_distance = _valid_reference_length(distance)
-        if st.button("Validate two-point calibration", type="primary", disabled=not (valid_distance and confirmed)):
-            if len(points) < 2:
-                st.error("Select two endpoints before validating.")
-            elif not valid_distance:
-                st.error("Enter a finite, positive measured reference length.")
-            elif not confirmed:
-                st.error("Confirm that this is an independently measured physical reference distance.")
-            else:
-                profile = calibrate_two_point(
-                    points[0], points[1], float(distance), camera_id=camera_id, image_size=size
-                )
-                _apply_profile(profile, save_fixed=False)
-                if profile.valid:
-                    st.warning("Manual calibration is based on operator-entered reference dimensions; it is not an independently verified fixed-station profile.")
-    elif method in {"Known rectangle", "Fixed table"}:
+        if st.button("Validate two-point calibration", type="primary", disabled=len(points) != 2 or not (valid_distance and confirmed)):
+            profile = calibrate_two_point(
+                points[0], points[1], float(distance), camera_id=camera_id, image_size=size,
+                exclude_reference_object=exclude_reference,
+            )
+            previous = st.session_state.get("calibration")
+            params = (
+                st.session_state.get("seg_params")
+                if st.session_state.get("processed_frame_identity") == identity else None
+            ) or _outline_params(settings)
+            if exclude_reference and not getattr(previous, "exclude_reference_object", False):
+                params = replace(params, selected_index=0)
+            _apply_profile(profile)
+            if profile.valid:
+                _process(profile, params)
+    elif method == "Known rectangle":
         points = collect_points(
             image,
             "rectangle",
@@ -281,57 +310,48 @@ def _calibrate_tab() -> None:
             "Click top-left, top-right, bottom-right, then bottom-left. The order is checked and is not corrected for you.",
         )
         st.caption("Enter dimensions measured from the physical reference rectangle. Do not use the unknown object's dimensions.")
-        width = st.number_input("Reference width (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_rectangle_width_cm")
-        height = st.number_input("Reference height (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_rectangle_height_cm")
-        label = "Validate rectangle and rectify" if method == "Known rectangle" else "Validate and save fixed table"
+        width = st.number_input("Reference width (cm)", min_value=0.0, step=0.1, key="manual_rectangle_width_cm")
+        height = st.number_input("Reference height (cm)", min_value=0.0, step=0.1, key="manual_rectangle_height_cm")
         dimensions_valid = _valid_reference_length(width) and _valid_reference_length(height)
-        if st.button(label, type="primary", disabled=not dimensions_valid):
-            if len(points) < 4:
-                st.error("Select all four corners in the stated order.")
-            else:
-                builder = calibrate_fixed_table if method == "Fixed table" else calibrate_rectangle
-                profile = builder(points, float(width), float(height), camera_id=camera_id, image_size=size)
-                _apply_profile(profile, save_fixed=method == "Fixed table")
+        if st.button("Validate rectangle and rectify", type="primary", disabled=len(points) != 4 or not dimensions_valid):
+            profile = calibrate_rectangle(points, float(width), float(height), camera_id=camera_id, image_size=size)
+            _apply_profile(profile)
     elif method == "Calibration grid":
-        st.caption("Use a printed chessboard grid lying flat on the inspection plane. Rows and columns are inner intersections; grid spacing must be independently known.")
+        st.caption("Place a printed chessboard grid flat beside the object on a light surface. The app detects its intersections automatically.")
         grid_columns = st.number_input("Inner grid columns", min_value=2, max_value=40, value=8, step=1)
         grid_rows = st.number_input("Inner grid rows", min_value=2, max_value=40, value=6, step=1)
-        spacing = st.number_input("Grid intersection spacing (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_grid_spacing_cm")
+        spacing = st.number_input("Grid intersection spacing (cm)", min_value=0.0, step=0.1, key="manual_grid_spacing_cm")
         st.caption("Enter the independently measured distance between adjacent printed grid intersections.")
         if st.button("Detect and validate grid", type="primary", disabled=not _valid_reference_length(spacing)):
             profile = guard(lambda: calibrate_grid(image, int(grid_columns), int(grid_rows), float(spacing), camera_id=camera_id))
             if profile is not None:
-                _apply_profile(profile, save_fixed=False)
-    else:
-        if not aruco_available():
-            st.warning("This OpenCV build has no ArUco detector. Use another calibration method.")
-        else:
-            st.caption("Dictionary DICT_4X4_50. The size is the printed black outer square, in centimetres.")
-            st.caption("Enter the measured outer black-square size of this specific printed marker; no standard print size is assumed.")
-            marker_cm = st.number_input("Printed marker size (cm)", min_value=0.0, value=0.0, step=0.1, key="manual_aruco_size_cm")
-            marker_id = st.number_input("Marker id (optional, -1 uses the first)", min_value=-1, value=-1, step=1)
-            if st.button("Detect marker and calibrate", type="primary", disabled=not _valid_reference_length(marker_cm)):
-                chosen = None if int(marker_id) < 0 else int(marker_id)
-                profile = guard(
-                    lambda: calibrate_aruco(
-                        image,
-                        float(marker_cm),
-                        marker_id=chosen,
-                        camera_id=camera_id,
-                    )
-                )
-                if profile is not None:
-                    _apply_profile(profile, save_fixed=False)
-    if st.button("Clear active calibration"):
-        mark_calibration_cleared(st.session_state, _current_frame_identity(image))
-        st.session_state.inspection = None
-        st.session_state.working_bgr = None
-        st.session_state.processed_frame_identity = None
-        st.success("Calibration cleared. The next process will stay in pixels.")
-    _show_active_calibration()
+                _apply_profile(profile)
+    elif method == "ArUco marker" and aruco_available():
+        st.caption("Trim the printed marker to its white margin and lay it flat beside the object with a clear gap. Enter the measured width of its black square. The app detects the corners automatically.")
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        marker = cv2.aruco.generateImageMarker(dictionary, 0, 400)
+        printable = cv2.copyMakeBorder(marker, 50, 50, 50, 50, cv2.BORDER_CONSTANT, value=255)
+        st.download_button("Download printable marker", cv2.imencode(".png", printable)[1].tobytes(),
+                           file_name="aruco-dict-4x4-50-id-0.png", mime="image/png")
+        marker_cm = st.number_input("Printed marker size (cm)", min_value=0.0, step=0.1, key="manual_aruco_size_cm")
+        with st.expander("Marker selection"):
+            marker_id = st.number_input("Marker ID (optional, -1 uses the first)", min_value=-1, value=-1, step=1)
+        if st.button("Detect marker and calibrate", type="primary", disabled=not _valid_reference_length(marker_cm)):
+            chosen = None if int(marker_id) < 0 else int(marker_id)
+            profile = guard(lambda: calibrate_aruco(image, float(marker_cm), marker_id=chosen, camera_id=camera_id))
+            if profile is not None:
+                _apply_profile(profile)
 
 
-def _load_station_profile(image) -> None:
+def _printed_target_download() -> None:
+    st.caption("Optional for verified centimetres. Print at 100% and place the trimmed target beside the object.")
+    st.download_button(
+        "Download actual-size calibration target", printable_target_pdf(),
+        file_name="size-inspector-calibration-target.pdf", mime="application/pdf",
+    )
+
+
+def _load_station_profile(image, *, show_controls: bool) -> None:
     """Offer a persisted fixed-station calibration and validate it against the loaded frame."""
     from core.measurement_models import CalibrationProfile
     width, height = int(image.shape[1]), int(image.shape[0])
@@ -346,13 +366,20 @@ def _load_station_profile(image) -> None:
                     or st.session_state.get("calibration") is not None):
                 st.session_state.calibration = None
                 clear_station_provenance(st.session_state, preserve_manual=True)
-                st.session_state.inspection = None
-                st.session_state.working_bgr = None
-                st.session_state.processed_frame_identity = None
-            st.info("No registered station profile is available. Use Inspection Station Setup to create one; manual calibration remains available below.")
+                _clear_measurements()
+            if show_controls:
+                st.info("Create a profile in Inspection Station Setup.")
             return
         options = {f"{s.station_code} — {s.name}": s for s in stations}
-        selected_label = st.selectbox("Inspection station", list(options), key="studio_station")
+        labels = list(options)
+        selected_label = st.session_state.get("studio_selected_station", st.session_state.get("studio_station"))
+        if selected_label not in options:
+            selected_label = labels[0]
+        if show_controls:
+            if st.session_state.get("studio_station") not in options:
+                st.session_state.studio_station = selected_label
+            selected_label = st.selectbox("Inspection station", labels, key="studio_station")
+            st.session_state.studio_selected_station = selected_label
         station = options[selected_label]
         frame_source_id = st.session_state.get("camera_id")
         frame_source_type = st.session_state.get("calibration_source_type") or st.session_state.get("capture_source_type")
@@ -362,9 +389,7 @@ def _load_station_profile(image) -> None:
             st.session_state.calibration = None
             st.session_state.manual_calibration_frame = None
             clear_station_provenance(st.session_state)
-            st.session_state.inspection = None
-            st.session_state.working_bgr = None
-            st.session_state.processed_frame_identity = None
+            _clear_measurements()
             st.error("CALIBRATION REQUIRED — the manual calibration is incompatible with this frame geometry/source. Recalibrate this image.")
             return
         candidate_profile = repo.active_calibration(station.id)
@@ -374,40 +399,36 @@ def _load_station_profile(image) -> None:
                                         expected_size, (width, height),
                                         source_type=frame_source_type):
             action = station_profile_action(st.session_state, identity, station.id, -1)
-            if action not in {"manual_override", "cleared"}:
+            if action == "load" and st.session_state.get("calibration") is not None:
                 st.session_state.calibration = None
                 clear_station_provenance(st.session_state, preserve_manual=True)
-                st.session_state.inspection = None
-                st.session_state.working_bgr = None
-                st.session_state.processed_frame_identity = None
-            st.error(
-                "CALIBRATION REQUIRED — captured source type, source ID, or frame geometry is not compatible with this station profile. "
-                f"Expected {station.source_identifier or '(not configured)'!r}; received {frame_source_id or '(unknown)'!r}. "
-                "Use the assigned camera/source or continue with pixel-only inspection."
-            )
+                _clear_measurements()
+            if show_controls:
+                st.warning(f"This station expects source {station.source_identifier or '(not configured)'!r} with matching frame dimensions.")
             return
         profile = repo.active_calibration(station.id, (width, height))
         if profile is None:
             latest = repo.latest_calibration(station.id)
             action = station_profile_action(st.session_state, identity, station.id, -1)
             if action not in {"manual_override", "cleared"}:
-                st.session_state.calibration = None
-                clear_station_provenance(st.session_state)
-                st.session_state.inspection = None
-                st.session_state.working_bgr = None
-                st.session_state.processed_frame_identity = None
-                if latest is not None and latest.frame_width == width and latest.frame_height == height:
+                if st.session_state.get("calibration") is not None:
+                    st.session_state.calibration = None
+                    clear_station_provenance(st.session_state)
+                    _clear_measurements()
+                if show_controls and latest is not None and latest.frame_width == width and latest.frame_height == height:
                     reason = repo.eligibility_reason(latest)
                     st.error(f"CALIBRATION BLOCKED — profile v{latest.version} is not eligible for dimensional inspection. {reason} Geometry-only VALID status and operator acknowledgment do not establish physical accuracy. Pixel-only inspection remains available.")
-                else:
+                elif show_controls:
                     st.error("CALIBRATION REQUIRED — no profile matches this station and frame resolution. Pixel-only inspection remains available.")
             return
         action = station_profile_action(st.session_state, identity, station.id, profile.id)
         if action in {"manual_override", "cleared"}:
-            st.caption("Station profile is not applied to this frame: an explicit per-image calibration override or clear is active.")
+            if show_controls:
+                st.caption("The current photo uses a per-image calibration setting.")
             return
         if action == "reuse":
-            st.caption(f"Active fixed profile v{profile.version} reused · station {station.station_code} · frame {width}×{height}.")
+            if show_controls:
+                st.caption(f"Active fixed profile v{profile.version} · station {station.station_code} · frame {width}×{height}.")
             return
         try:
             payload = json.loads(profile.calibration_data_json)
@@ -436,12 +457,12 @@ def _load_station_profile(image) -> None:
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             st.session_state.calibration = None
             clear_station_provenance(st.session_state, preserve_manual=True)
-            st.session_state.inspection = None
-            st.session_state.working_bgr = None
-            st.session_state.processed_frame_identity = None
+            _clear_measurements()
             st.error(f"CALIBRATION REQUIRED — saved profile failed integrity validation ({exc}). Pixel-only inspection remains available.")
             return
-        st.caption(f"{repo.eligibility_reason(profile)} Profile v{profile.version} · camera {profile.camera_id or 'unassigned'} · matching frame {width}×{height}. Movement is not detectable from resolution alone.")
+        if show_controls:
+            st.caption(f"{repo.eligibility_reason(profile)} Profile v{profile.version} · camera {profile.camera_id or 'unassigned'} · matching frame {width}×{height}.")
+        _clear_measurements()
         mark_station_profile_loaded(st.session_state, identity, station.id, profile.id,
                                     calibration, profile.source_identifier or "")
 
@@ -462,154 +483,165 @@ def _valid_reference_length(value: object) -> bool:
     return math.isfinite(number) and number > 0
 
 
-def _segment_tab() -> None:
-    image = st.session_state.get("captured_bgr")
-    if image is None:
-        st.info("Capture a frame before segmentation.")
-        return
+def _outline_params(settings, **overrides) -> SegmentationParams:
+    values = dict(
+        blur_kernel=int(settings.blur_kernel),
+        threshold_mode=settings.threshold_mode,
+        invert=bool(settings.invert),
+        morph_kernel=int(settings.morph_kernel),
+        morph_open=int(settings.morph_open),
+        morph_close=int(settings.morph_close),
+        canny_low=int(settings.canny_low),
+        canny_high=int(settings.canny_high),
+        min_area_ratio=float(settings.min_area_ratio),
+        max_objects=int(settings.max_objects),
+    )
+    values.update(overrides)
+    return SegmentationParams(**values)
+
+
+def _measurement_controls() -> None:
     settings = st.session_state.settings
-    st.subheader("Parameters")
-    mode = st.selectbox(
-        "Threshold",
-        ["otsu", "adaptive", "border_contrast", "canny"],
-        index=["otsu", "adaptive", "border_contrast", "canny"].index(settings.threshold_mode)
-        if settings.threshold_mode in {"otsu", "adaptive", "border_contrast", "canny"}
-        else 0,
-    )
-    blur = st.slider("Gaussian blur", 1, 21, int(settings.blur_kernel), step=2)
-    invert = st.checkbox("Invert foreground and background", value=bool(settings.invert))
-    morph = st.slider("Morphology kernel", 1, 15, int(settings.morph_kernel), step=2)
-    opened = st.slider("Open iterations", 0, 4, int(settings.morph_open))
-    closed = st.slider("Close iterations", 0, 4, int(settings.morph_close))
-    canny_low = st.slider("Canny low", 0, 255, int(settings.canny_low))
-    canny_high = st.slider("Canny high", 1, 400, int(settings.canny_high))
-    adaptive_block = st.slider("Adaptive block size", 3, 99, 31, step=2)
-    adaptive_c = st.slider("Adaptive threshold constant", -20, 20, 5)
-    st.caption(
-        "Otsu and border contrast use the whole frame. Adaptive block and constant apply only in adaptive mode. "
-        "Border contrast treats the frame edge as the table. Invert swaps the mask after that border check."
-    )
-    min_area = st.slider("Minimum area ratio", 0.0, 0.1, float(settings.min_area_ratio), step=0.001)
-    max_objects = st.slider("Maximum objects", 1, 20, int(settings.max_objects))
-    candidates = []
-    previous = st.session_state.get("inspection")
-    if previous is not None:
-        candidates = previous.segmentation.candidates
-    selected = 0
-    if candidates:
-        selected = st.selectbox(
-            "Selected outline",
-            list(range(len(candidates))),
-            format_func=lambda index: f"Object {index + 1} · {candidates[index].area_px:.0f} px²",
+    calibration = st.session_state.get("calibration")
+    calibrated = calibration is not None and calibration.valid
+    if calibrated:
+        st.caption("Measuring in centimetres with the active calibration.")
+    else:
+        st.caption("Measure uses centimetres when it detects the app's printed target. Photos without a scale use pixels.")
+
+    with st.expander("Outline settings"):
+        modes = ["otsu", "border_contrast", "adaptive", "canny"]
+        mode = st.selectbox(
+            "Threshold", modes, index=modes.index(settings.threshold_mode) if settings.threshold_mode in modes else 0,
         )
-    params = SegmentationParams(
-        blur_kernel=int(blur),
-        threshold_mode=mode,
-        invert=bool(invert),
-        morph_kernel=int(morph),
-        morph_open=int(opened),
-        morph_close=int(closed),
-        canny_low=int(canny_low),
-        canny_high=int(canny_high),
-        adaptive_block=int(adaptive_block),
-        adaptive_c=int(adaptive_c),
-        min_area_ratio=float(min_area),
-        max_objects=int(max_objects),
-        selected_index=int(selected),
-    )
-    st.session_state.seg_params = params
-    col1, col2 = st.columns(2)
-    if col1.button("Process in pixels", type="primary"):
-        _process(None)
-    if col2.button("Process with calibration"):
-        calibration = st.session_state.get("calibration")
-        if calibration is None or not calibration.valid:
-            st.error("There is no valid calibration. Centimetres were not calculated.")
-        else:
-            _process(calibration)
-    inspection = st.session_state.get("inspection")
-    working = st.session_state.get("working_bgr")
-    if inspection is not None and working is not None:
-        if inspection.segmentation.accuracy_claim:
-            banner("ok", inspection.segmentation.message)
-        elif inspection.segmentation.measurement_allowed:
-            banner("warn", inspection.segmentation.message)
-        else:
-            banner("bad", inspection.segmentation.message)
-        st.write(
-            f"Contrast span (1st–99th percentile): {inspection.segmentation.contrast:.1f}. "
-            f"Filtered objects: {inspection.segmentation.object_count}. "
-            f"Raw components: {inspection.segmentation.raw_component_count}."
-        )
-        left, right = st.columns(2)
-        with left:
-            show_bgr(working, "Working image (rectified when a homography is active)")
-        with right:
-            mask = inspection.segmentation.mask
-            if mask is not None:
-                st.image(mask, caption="Foreground mask", use_container_width=True)
-            else:
-                st.info("No mask was produced.")
+        invert = st.checkbox("Invert foreground and background", value=bool(settings.invert))
+        min_area = st.slider("Minimum object area as a fraction of the image", 0.0, 0.1, float(settings.min_area_ratio), step=0.001)
+        previous = st.session_state.get("inspection")
+        candidates = previous.segmentation.candidates if previous is not None else []
+        selected = 0
+        if 1 < len(candidates) <= settings.max_objects:
+            selected = st.selectbox(
+                "Object outline", list(range(len(candidates))),
+                format_func=lambda index: f"Object {index + 1} · {candidates[index].area_px:.0f} px²",
+            )
+    if st.button("Measure object", type="primary"):
+        params = _outline_params(settings, threshold_mode=mode, invert=invert, min_area_ratio=min_area, selected_index=selected)
+        _measure_current_frame(params)
 
 
-def _measure_tab() -> None:
+def _measure_current_frame(params: SegmentationParams) -> None:
+    image = st.session_state.captured_bgr
+    _auto_calibrate_printed_target(image)
+    calibration = st.session_state.get("calibration")
+    _process(calibration if calibration is not None and calibration.valid else None, params)
+
+
+def _auto_calibrate_printed_target(image) -> None:
+    calibration = st.session_state.get("calibration")
+    if not aruco_available() or (calibration is not None and calibration.valid):
+        return
+    identity = _current_frame_identity(image)
+    if st.session_state.get("station_profile_cleared_frame") == identity:
+        return
+    cached = st.session_state.get("printed_target_detection")
+    if cached is None or cached[0] != identity:
+        detected = detect_printed_target(image, camera_id=st.session_state.get("camera_id"))
+        cached = (identity, detected if detected.valid else None)
+        st.session_state.printed_target_detection = cached
+    if cached[1] is not None:
+        _clear_measurements()
+        mark_manual_override(st.session_state, identity)
+        st.session_state.calibration = cached[1]
+
+
+def _measurement_results() -> None:
     inspection = st.session_state.get("inspection")
     working = st.session_state.get("working_bgr")
     if inspection is None or working is None:
-        st.info("Process a frame on the Segment tab. This tab does not invent measurements.")
         return
-    for note in inspection.warnings:
-        banner("warn" if UNCALIBRATED_BANNER in note or "perspective" in note.lower() else "bad", note)
+    _show_outline_result(inspection, working)
+    if inspection.geometry is not None:
+        with st.expander("All measurements"):
+            measurement_table(inspection.geometry.measurements)
+    calibration = st.session_state.get("calibration") if inspection.calibrated else None
+    if calibration is not None and not calibration.perspective_corrected:
+        st.caption("For two-point calibration, keep the camera overhead and the reference level with the object.")
+    if st.checkbox("Show garment measurements"):
+        _garment_tab()
+
+
+def _show_outline_result(inspection, working) -> None:
     geometry = inspection.geometry
-    if geometry is None:
-        st.warning("Pixel and centimetre geometry were withheld because the outline was not accepted.")
-        return
-    if not geometry.calibrated:
-        banner("bad", f"{UNCALIBRATED_BANNER} — centimetre columns are intentionally empty.")
-    measurement_table(geometry.measurements)
-    if geometry.centroid_px is not None:
-        st.write(
-            f"Centroid (pixels): ({geometry.centroid_px[0]:.1f}, {geometry.centroid_px[1]:.1f}). "
-            + (
-                f"Centroid on the rectified plane: ({geometry.centroid_cm[0]:.2f}, {geometry.centroid_cm[1]:.2f}) cm from the reference origin."
-                if geometry.centroid_cm is not None
-                else "No physical origin is available for the centroid."
-            )
-        )
-    descriptors = geometry.descriptors
-    st.write(
-        "Shape descriptors — "
-        f"circularity { _fmt(descriptors.circularity) }, "
-        f"solidity { _fmt(descriptors.solidity) }, "
-        f"extent { _fmt(descriptors.extent) }, "
-        f"rectangularity { _fmt(descriptors.rectangularity) }, "
-        f"aspect { _fmt(descriptors.aspect_ratio) }, "
-        f"equivalent diameter { _fmt(descriptors.equivalent_diameter_px) } px"
-        + (
-            f" / {descriptors.equivalent_diameter_cm:.2f} cm"
-            if descriptors.equivalent_diameter_cm is not None
-            else ""
-        )
-        + ". Equivalent diameter is an area approximation, not a measured caliper diameter."
-    )
-    st.subheader("Distance between two points")
-    points = collect_points(working, "distance", 2, "Click the two points on the working image.")
-    if st.button("Calculate point distance"):
-        if len(points) < 2:
-            st.error("Select two points.")
+    if not inspection.segmentation.accuracy_claim:
+        st.warning(inspection.segmentation.message)
+    if geometry is not None:
+        metrics = {item.name: item for item in geometry.measurements}
+        outline = getattr(geometry, "outline_corners", None)
+        if outline is not None:
+            length, width = metrics["outline_length"], metrics["outline_width"]
         else:
-            st.session_state.distance_measurement = distance_measurement(
-                points[0], points[1], st.session_state.get("calibration") if geometry.calibrated else None
-            )
-    if st.session_state.get("distance_measurement") is not None:
-        measurement_table([st.session_state.distance_measurement])
+            length, width = metrics["rotated_length"], metrics["rotated_width"]
+        paper_estimate = (
+            not inspection.calibrated and outline is not None
+            and _looks_like_paper(working, inspection.segmentation.mask, length.value_px, width.value_px)
+        )
+        if paper_estimate:
+            st.caption("Assumes A4 paper. A physical scale is required to verify the size.")
+            columns = st.columns(2)
+            for column, axis, cm in zip(columns, ("length", "width"), A4_DIMENSIONS_CM):
+                column.metric(f"Estimated {axis}", f"{cm:g} cm")
+            st.caption(f"Detected outline in the photo: {length.value_px:.1f} × {width.value_px:.1f} px.")
+        else:
+            if outline is not None:
+                st.caption("Four-sided outline detected. Length and width average opposing edges.")
+            columns = st.columns(2)
+            for column, label, item in zip(columns, ("Length", "Width"), (length, width)):
+                value = f"{item.value_cm:.2f} cm" if item.physical_valid else f"{item.value_px:.1f} px"
+                column.metric(label, value)
+            if not inspection.calibrated:
+                st.caption("Image dimensions in pixels. Physical size requires a scale in the photo or an active camera calibration.")
+            elif not geometry.accuracy_claim:
+                st.caption("Isolate a single object for automatic centimetre measurements.")
+        show_bgr(
+            annotate(working, contour=inspection.segmentation.contour,
+                     rotated_box=outline or geometry.rotated_box),
+            "Measured outline",
+        )
+
+
+def _looks_like_paper(image, mask, length_px: float, width_px: float) -> bool:
+    """Restrict the A4 estimate to light, nearly neutral, sheet-shaped outlines."""
+    if mask is None or width_px <= 0 or not 1.2 <= length_px / width_px <= 1.65:
+        return False
+    channels = cv2.mean(image, mask=mask)[:3]
+    return min(channels) >= 140 and max(channels) - min(channels) <= 35
+
+
+def _measure_point_distance(image) -> None:
+    calibration = st.session_state.get("calibration")
+    if calibration is not None and not calibration.valid:
+        calibration = None
+    working = st.session_state.get("working_bgr")
+    if working is None:
+        working = guard(lambda: prepare_working_image(image, calibration))
+        if working is None:
+            return
+    unit = "centimetres" if calibration is not None else "pixels"
+    points = collect_points(
+        working, "distance", 2,
+        f"Select two points on the photo. Their distance appears automatically in {unit}.",
+    )
+    result = distance_measurement(points[0], points[1], calibration) if len(points) == 2 else None
+    st.session_state.distance_measurement = result
+    if result is not None:
+        if not result.valid:
+            st.warning(result.quality_note)
+        else:
+            value = f"{result.value_cm:.2f} cm" if result.physical_valid else f"{result.value_px:.1f} px"
+            st.metric("Distance", value)
 
 
 def _garment_tab() -> None:
-    category = st.session_state.get("inspection_object_category", "sportswear")
-    if category not in {"sportswear", "garment"}:
-        st.info(f"Garment-specific landmarks are disabled for the {category} category. Use calibrated planar geometry and that product's category-specific specification instead.")
-        return
     inspection = st.session_state.get("inspection")
     working = st.session_state.get("working_bgr")
     if inspection is None or working is None:
@@ -651,15 +683,16 @@ def _review_tab() -> None:
     if inspection is None or working is None:
         st.info("Nothing to review yet. Process a captured frame first.")
         return
-    options = AnnotationOptions(
-        contour=st.checkbox("Contour", value=True),
-        mask=st.checkbox("Mask tint", value=True),
-        calibration=st.checkbox("Calibration reference", value=True),
-        measurements=st.checkbox("Measurement lines", value=True),
-        rotated_box=st.checkbox("Rotated box", value=True),
-        orientation=st.checkbox("Orientation arrow", value=True),
-        labels=st.checkbox("Labels", value=True),
-    )
+    with st.expander("Overlay settings"):
+        options = AnnotationOptions(
+            contour=st.checkbox("Contour", value=True),
+            mask=st.checkbox("Mask tint", value=True),
+            calibration=st.checkbox("Calibration reference", value=True),
+            measurements=st.checkbox("Measurement lines", value=True),
+            rotated_box=st.checkbox("Measurement outline", value=True),
+            orientation=st.checkbox("Orientation arrow", value=True),
+            labels=st.checkbox("Labels", value=True),
+        )
     geometry = inspection.geometry
     annotated = annotate(
         working,
@@ -667,13 +700,13 @@ def _review_tab() -> None:
         mask=inspection.segmentation.mask,
         calibration=st.session_state.get("calibration"),
         measurements=_annotated_measurements(inspection),
-        rotated_box=None if geometry is None else geometry.rotated_box,
+        rotated_box=None if geometry is None else getattr(geometry, "outline_corners", None) or geometry.rotated_box,
         centroid=None if geometry is None else geometry.centroid_px,
         orientation_deg=None if geometry is None else geometry.orientation_deg,
         options=options,
     )
     show_bgr(annotated, "Annotated working image")
-    st.caption("Green outline, orange rotated box, magenta calibration, teal orientation. Labels are in centimetres only when calibration is valid.")
+    st.caption("Green detected contour, orange measurement outline, magenta calibration, and teal orientation.")
     png = guard(lambda: encode_png(annotated))
     if png is not None:
         st.download_button("Download annotated PNG", data=png, file_name="inspection_annotation.png", mime="image/png")
@@ -719,7 +752,8 @@ def _quality_inspection_tab() -> None:
         variant_labels = {f"{v.size} · {v.SKU}" : v.id for v in variants}
         variant_label = st.selectbox("Size / SKU", list(variant_labels), key="qc_variant")
         variant_id = variant_labels[variant_label]
-        specs = SpecificationRepository(session).list(product_variant_id=variant_id, status="APPROVED")
+        specs = SpecificationRepository(session).list(product_variant_id=variant_id, status="APPROVED",
+                                                      include_garment_charts=False)
         if not specs:
             st.warning("No approved standard exists for this variant. Draft standards cannot be used for production decisions.")
             return
@@ -756,7 +790,7 @@ def _quality_inspection_tab() -> None:
         if not calibrated:
             st.warning("No valid calibration is active. Saving will record required dimensions as INCOMPLETE; it cannot issue dimensional PASS.")
         if bundle is None:
-            st.info("Process the captured frame on the Segment tab, then return here.")
+            st.info("Measure the object on the Measure tab, then return here.")
             return
         active_frame = _current_frame_identity(image)
         processed_frame = st.session_state.get("processed_frame_identity")
@@ -811,9 +845,9 @@ def _quality_inspection_tab() -> None:
                 st.error(f"Inspection could not be saved: {exc}")
 
 
-def _process(calibration) -> None:
+def _process(calibration, params: SegmentationParams) -> None:
     image = st.session_state.get("captured_bgr")
-    params = st.session_state.get("seg_params") or SegmentationParams()
+    _clear_measurements(reset_distance=False)
 
     def _run():
         return inspect_frame(
@@ -830,13 +864,12 @@ def _process(calibration) -> None:
     working, bundle = processed
     st.session_state.working_bgr = working
     st.session_state.inspection = bundle
+    st.session_state.seg_params = params
     st.session_state.processed_frame_identity = _current_frame_identity(image)
-    st.session_state.manual_measurements = {}
-    st.session_state.distance_measurement = None
-    st.success("Frame processed. Review the outline before reading any size.")
 
 
-def _apply_profile(profile, *, save_fixed: bool) -> None:
+def _apply_profile(profile) -> None:
+    _clear_measurements()
     for message in profile.validation_messages:
         if profile.valid:
             st.write(message)
@@ -854,43 +887,52 @@ def _apply_profile(profile, *, save_fixed: bool) -> None:
     image = st.session_state.get("captured_bgr")
     if image is not None:
         mark_manual_override(st.session_state, _current_frame_identity(image))
-    st.session_state.inspection = None
-    st.session_state.working_bgr = None
-    st.session_state.processed_frame_identity = None
-    banner("ok", f"Calibration accepted · {profile.method} · {profile.pixels_per_cm:.3f} px/cm · {profile.timestamp}")
-    if save_fixed:
-        path = PROJECT_ROOT / st.session_state.settings.calibration_dir / "fixed_table.json"
-        saved = guard(lambda: save_profile(profile, path))
-        if saved is not None:
-            st.success(f"Saved fixed-table profile to {saved.as_posix()}.")
+    st.success("Calibration ready. Open Measure to get dimensions in centimetres.")
 
 
-def _show_active_calibration() -> None:
+def _show_active_calibration(image) -> None:
     profile = st.session_state.get("calibration")
     if profile is None:
-        banner("bad", f"{UNCALIBRATED_BANNER}. Pixel measurements can still be run. Centimetres stay hidden.")
+        cached = st.session_state.get("printed_target_detection")
+        identity = _current_frame_identity(image)
+        if (cached is not None and cached[0] == identity and cached[1] is None
+                and st.session_state.get("station_profile_cleared_frame") != identity):
+            st.caption("No usable printed target detected. Photo-only measurements are still available.")
+        else:
+            st.caption("No calibration active.")
         return
+    method = "Printed target" if profile.source == TARGET_SOURCE else profile.method.replace("_", " ").capitalize()
     st.write(
-        f"Method {profile.method} · source {profile.source} · camera {profile.camera_id or 'unspecified'} · "
-        f"perspective corrected: {'yes' if profile.perspective_corrected else 'no'}."
+        f"Active calibration · {method} · {profile.pixels_per_cm:.2f} px/cm"
     )
-    if st.session_state.get("station_calibration_profile_id") is not None:
-        st.success("Calibration provenance: independently reference-verified fixed-station profile.")
-    else:
-        st.warning("Calibration provenance: operator-entered per-image reference. This is not an independently verified fixed-station profile.")
 
 
-def _store_frame(image, source_name: str, camera_id: str) -> None:
+def _clear_measurements(*, reset_distance: bool = True) -> None:
+    st.session_state.working_bgr = None
+    st.session_state.inspection = None
+    st.session_state.processed_frame_identity = None
+    st.session_state.manual_measurements = {}
+    if reset_distance:
+        st.session_state.distance_measurement = None
+        reset_points("distance")
+    for name, _label in GARMENT_FIELDS:
+        reset_points(f"garment_{name}")
+
+
+def store_captured_frame(image, source_name: str | None, camera_id: str | None, source_type: str | None, *, captured_at=None) -> None:
     calibration = st.session_state.get("calibration")
     profile_id = st.session_state.get("station_calibration_profile_id")
     station_profile_compatible = (
-        profile_id is not None
-        and st.session_state.get("station_profile_source_id") == camera_id
-        and st.session_state.get("station_profile_resolution") == (int(image.shape[1]), int(image.shape[0]))
+        image is not None and profile_id is not None
+        and station_frame_compatible(
+            st.session_state.get("station_profile_source_id"), camera_id,
+            st.session_state.get("station_profile_resolution") or (), (int(image.shape[1]), int(image.shape[0])),
+            source_type=source_type,
+        )
     )
     if not station_profile_compatible:
-        if calibration is not None:
-            st.warning("The previous per-image calibration was cleared. Calibrate this frame or load a compatible station profile.")
+        if calibration is not None and image is not None:
+            st.caption("The previous calibration belonged to the previous photo.")
         st.session_state.calibration = None
         clear_station_provenance(st.session_state)
         st.session_state.station_profile_cleared_frame = None
@@ -900,37 +942,17 @@ def _store_frame(image, source_name: str, camera_id: str) -> None:
     st.session_state.captured_bgr = image
     st.session_state.source_name = source_name
     st.session_state.camera_id = camera_id
-    for point_key in ("two_point_points", "rectangle_points", "station_calibration_corners_points"):
-        st.session_state[point_key] = []
-    for click_key in ("two_point_last_click", "rectangle_last_click", "station_calibration_corners_last_click"):
-        st.session_state[click_key] = None
+    for picker in ("two_point", "rectangle", "station_calibration_corners"):
+        reset_points(picker)
     # A new frame requires fresh, intentional physical-reference inputs.
     for key in ("manual_two_point_length_cm", "manual_rectangle_width_cm", "manual_rectangle_height_cm",
                 "manual_grid_spacing_cm", "manual_aruco_size_cm"):
         st.session_state[key] = 0.0
     st.session_state.manual_two_point_length_confirmed = False
-    st.session_state.capture_timestamp = datetime.now(timezone.utc).timestamp()
-    st.session_state.calibration_source_type = None
-    if source_name.startswith("sample") or "synthetic" in source_name:
-        st.session_state.capture_source_type = "synthetic"
-    elif source_name.startswith("webcam") or "local-camera" in source_name:
-        st.session_state.capture_source_type = "local_webcam"
-    elif source_name.startswith("video:"):
-        st.session_state.capture_source_type = "video_frame"
-    elif source_name.startswith("remote-stream:"):
-        st.session_state.capture_source_type = "remote_camera"
-    elif source_name.startswith("upload:"):
-        st.session_state.capture_source_type = "image_upload"
-    elif source_name == st.session_state.settings.camera_name:
-        st.session_state.capture_source_type = "browser_camera"
-    else:
-        st.session_state.capture_source_type = "unknown"
-    st.session_state.calibration_source_type = st.session_state.capture_source_type
-    st.session_state.inspection = None
-    st.session_state.working_bgr = None
-    st.session_state.processed_frame_identity = None
-    st.session_state.manual_measurements = {}
-    st.session_state.distance_measurement = None
+    st.session_state.capture_timestamp = captured_at if captured_at is not None else datetime.now(timezone.utc).timestamp()
+    st.session_state.capture_source_type = source_type
+    st.session_state.calibration_source_type = source_type
+    _clear_measurements()
 
 
 @st.fragment(run_every=2.0)
@@ -952,7 +974,7 @@ def _remote_snapshot_preview() -> None:
                 min_edge=st.session_state.settings.min_edge,
                 max_edge=st.session_state.settings.max_edge,
             )
-            _store_frame(checked, f"remote-stream:{camera_id}", camera_id)
+            store_captured_frame(checked, f"remote-stream:{camera_id}", camera_id, "remote_camera")
             st.success("Snapshot captured into the shared inspection pipeline. It will not be saved until you choose to save an inspection.")
     except VisionError as exc:
         st.warning(f"Periodic camera snapshot unavailable: {exc.message}")
@@ -1037,9 +1059,3 @@ def _measurement_from_dict(payload: dict):
         points=payload.get("points"),
         unit_note=payload.get("unit_note") or "",
     )
-
-
-def _fmt(value) -> str:
-    if value is None:
-        return "—"
-    return f"{value:.3f}"

@@ -24,6 +24,10 @@ The desk opens at http://localhost:8501. A new operational database starts empty
 
 Frigate is optional. Without `FRIGATE_URL` configured, its page reports **Not connected** and the main application remains usable.
 
+The **Garment inspection** tab in Measurement Studio supports shirt and trouser POMs, including operator-reviewed landmark proposals, seam paths, approved charts and declared-size inspection. See [Garment workflow](GARMENT_WORKFLOW.md) and the [garment validation report](GARMENT_VALIDATION_REPORT.md).
+
+Optional local instance, category and named landmark inference uses an administrator-provisioned ONNX bundle. See [local model setup](GARMENT_MODEL_SETUP.md) and the [non-production size chart examples](examples/size_charts).
+
 ## Tests
 
 ```powershell
@@ -70,10 +74,10 @@ For repeatable software timing on the supplied synthetic rectangle, run `python 
 
 ## How a measurement is produced
 
-1. Capture is separate from processing. Upload PNG/JPEG, take a browser snapshot, grab one webcam frame, pick a local-video frame, or capture/preview a private-network camera snapshot.
-2. Calibrate with a two-point length, a known rectangle, the registered fixed-station profile, an optional detected chessboard grid, or an ArUco marker (`DICT_4X4_50`) when this OpenCV build includes the detector. Station profiles load only when capture source ID and frame geometry match.
-3. Process the stored frame. A valid homography rectifies the plane first. An invalid calibration is refused and centimetres stay hidden.
-4. Review the contour, mask, rotated box, and labels, then download the annotated PNG.
+1. Upload an image in **Capture** to measure it immediately. Expand **Other capture sources** for webcam, video, and private-network camera inputs.
+2. For centimetres, download the PDF target from **Calibrate**, print at **Actual size (100%)**, and place the trimmed target flat beside the object. The app already knows the dimensions of its own target. The **Calibrate** tab also lists other markers, grids, manual references, and saved station controls.
+3. Read the length and width beneath the upload. For four-sided objects, the app measures opposing outline edges and averages each pair. Without a scale, light paper-like outlines show a labelled A4 estimate alongside measured pixels. Use **Measure object** to rerun with different outline settings or a newly applied calibration.
+4. Open **Review & export** to download the annotated PNG or measurements.
 
 Automatic garment landmarks are used only when the silhouette supports them. Chest width is never copied from the outer bounding box, and sleeve length is never copied from the overall object length. Otherwise the method is `UNAVAILABLE` and you place the endpoints yourself.
 

@@ -1,0 +1,188 @@
+{
+  "usage": "NON-PRODUCTION EXAMPLE",
+  "code": "EXAMPLE-TROUSER",
+  "version": "TEMPLATE-01",
+  "category": "TROUSER",
+  "brand": "Example brand",
+  "manufacturer": "Example manufacturer",
+  "customer": "Example customer",
+  "style": "Template style",
+  "fit_system": "Example fit system",
+  "fit_type": "Regular",
+  "effective_date": "2026-01-01",
+  "protocol_version": "flat-garment-v1",
+  "entries": [
+    {
+      "sku": "EXAMPLE-TROUSER-30x30",
+      "size": "30x30",
+      "dimensions": [
+        {
+          "dimension": "flat_waist_width",
+          "target_cm": 38,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": true,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "hip_width",
+          "target_cm": 50,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": true,
+          "offset_cm": 15,
+          "basis": "direct"
+        },
+        {
+          "dimension": "upper_thigh_width",
+          "target_cm": 29,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": 3,
+          "basis": "direct"
+        },
+        {
+          "dimension": "knee_width",
+          "target_cm": 21,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": 31,
+          "basis": "direct"
+        },
+        {
+          "dimension": "front_rise",
+          "target_cm": 27,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "inseam_length",
+          "target_cm": 76,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": true,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "outseam_length",
+          "target_cm": 102,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "leg_opening_width",
+          "target_cm": 18,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": null,
+          "basis": "direct"
+        }
+      ]
+    },
+    {
+      "sku": "EXAMPLE-TROUSER-32x30",
+      "size": "32x30",
+      "dimensions": [
+        {
+          "dimension": "flat_waist_width",
+          "target_cm": 39,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": true,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "hip_width",
+          "target_cm": 51,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": true,
+          "offset_cm": 15,
+          "basis": "direct"
+        },
+        {
+          "dimension": "upper_thigh_width",
+          "target_cm": 30,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": 3,
+          "basis": "direct"
+        },
+        {
+          "dimension": "knee_width",
+          "target_cm": 22,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": 31,
+          "basis": "direct"
+        },
+        {
+          "dimension": "front_rise",
+          "target_cm": 28,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "inseam_length",
+          "target_cm": 76,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": true,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "outseam_length",
+          "target_cm": 102,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": null,
+          "basis": "direct"
+        },
+        {
+          "dimension": "leg_opening_width",
+          "target_cm": 19,
+          "lower_tolerance_cm": 0.5,
+          "upper_tolerance_cm": 0.75,
+          "unit": "cm",
+          "required": false,
+          "offset_cm": null,
+          "basis": "direct"
+        }
+      ]
+    }
+  ]
+}

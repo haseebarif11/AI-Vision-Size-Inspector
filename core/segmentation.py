@@ -19,14 +19,29 @@ from core.measurement_models import ContourCandidate, SegmentationParams, Segmen
 logger = logging.getLogger(__name__)
 
 
-def segment(image: np.ndarray, params: SegmentationParams | None = None) -> SegmentationResult:
+def segment(
+    image: np.ndarray,
+    params: SegmentationParams | None = None,
+    *,
+    allowed_mask: np.ndarray | None = None,
+    reference_line: tuple[tuple[float, float], tuple[float, float]] | None = None,
+) -> SegmentationResult:
     if image is None or not isinstance(image, np.ndarray) or image.size == 0:
         raise VisionError("There is no image to segment.", "empty_image")
     if image.ndim != 3 or image.shape[2] != 3:
         raise VisionError("Segmentation expects a BGR colour image.", "invalid_image")
     settings = (params or SegmentationParams()).normalized()
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    contrast = _contrast(gray)
+    if allowed_mask is not None:
+        boundary = cv2.morphologyEx(
+            allowed_mask, cv2.MORPH_GRADIENT, np.ones((3, 3), dtype=np.uint8),
+        )
+        background = gray[(boundary > 0) & (allowed_mask > 0)]
+        if background.size:
+            gray[allowed_mask == 0] = np.uint8(np.median(background))
+    # Keep small but measurable objects from falling entirely outside the contrast sample.
+    tail_percentile = min(1.0, max(0.05, 50.0 * settings.min_area_ratio))
+    contrast = _contrast(gray, tail_percentile)
     if contrast < 18.0:
         return _result(
             SegmentationStatus.LOW_CONTRAST,
@@ -44,11 +59,23 @@ def segment(image: np.ndarray, params: SegmentationParams | None = None) -> Segm
         blurred = cv2.GaussianBlur(gray, (settings.blur_kernel, settings.blur_kernel), 0)
     mask, polarity_note = _apply_polarity(_binary_mask(blurred, settings), settings.invert)
     mask = _morphology(mask, settings)
+    if allowed_mask is not None:
+        mask = cv2.bitwise_and(mask, allowed_mask)
     contours, _hierarchy = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     raw_count = len(contours)
     height, width = gray.shape
     min_area = settings.min_area_ratio * float(height * width)
     kept = [item for item in contours if cv2.contourArea(item) >= min_area]
+    reference = _reference_contour(kept, reference_line) if reference_line is not None else None
+    if reference is not None:
+        kept = [item for item in kept if item is not reference]
+        if not kept:
+            return _result(
+                SegmentationStatus.NO_OBJECT,
+                "Only the calibration reference was detected. Place a separate object beside it, or use a known feature on the object as the reference.",
+                None, None, [], 0, raw_count, gray.shape, contrast,
+            )
+        polarity_note = _with_note(polarity_note, "The calibration reference was excluded from object detection.").strip()
     kept.sort(key=cv2.contourArea, reverse=True)
     if not kept:
         edges = cv2.Canny(blurred, settings.canny_low, settings.canny_high)
@@ -100,14 +127,16 @@ def segment(image: np.ndarray, params: SegmentationParams | None = None) -> Segm
     contour = kept[selected]
     object_mask = np.zeros_like(mask)
     cv2.drawContours(object_mask, [contour], -1, 255, thickness=cv2.FILLED)
-    clipped = touches_image_border(object_mask, margin=1)
+    clipped = touches_image_border(object_mask, margin=1) or (
+        allowed_mask is not None and cv2.countNonZero(cv2.bitwise_and(object_mask, boundary)) > 0
+    )
     overlap = _boxes_overlap(kept)
     merged = _possible_merge(object_mask)
     if clipped:
         return _result(
             SegmentationStatus.CLIPPED,
             _with_note(
-                "The object touches the image border, so its size is incomplete. Move it fully into the frame and process the frame again.",
+                "The object reaches the edge of the measurement area. Keep it fully in frame with a clear gap from the calibration reference, then measure again.",
                 polarity_note,
             ),
             object_mask,
@@ -179,6 +208,17 @@ def segment(image: np.ndarray, params: SegmentationParams | None = None) -> Segm
         measurement_allowed=True,
         accuracy_claim=True,
     )
+
+
+def _reference_contour(
+    contours: list[np.ndarray], points: tuple[tuple[float, float], tuple[float, float]]
+) -> np.ndarray | None:
+    """Match both endpoints to one outline, allowing for rasterized edges."""
+    matches = [
+        contour for contour in contours
+        if all(cv2.pointPolygonTest(contour, (float(x), float(y)), True) >= -3.0 for x, y in points)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _binary_mask(gray: np.ndarray, settings: SegmentationParams) -> np.ndarray:
@@ -271,8 +311,8 @@ def _with_note(message: str, note: str) -> str:
     return f"{message} {note}"
 
 
-def _contrast(gray: np.ndarray) -> float:
-    low, high = np.percentile(gray, [1, 99])
+def _contrast(gray: np.ndarray, tail_percentile: float) -> float:
+    low, high = np.percentile(gray, [tail_percentile, 100.0 - tail_percentile])
     return float(high - low)
 
 

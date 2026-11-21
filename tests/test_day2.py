@@ -526,14 +526,13 @@ def test_all_streamlit_navigation_pages_render_without_exceptions(tmp_path, monk
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
     app = AppTest.from_file("app.py").run(timeout=60)
     assert not app.exception
-    for page in [
-        "Product Catalog", "Product Standards", "Measurement Studio",
-        "Inspection Station Setup", "Inspection History", "Analytics", "Accuracy Validation",
-        "Frigate Cameras", "Reference Shape", "Cuboid Volume Calculator", "Settings", "Overview",
-    ]:
-        navigation = next(widget for widget in app.radio if widget.label == "Navigate")
-        app = navigation.set_value(page).run(timeout=60)
+    for page in ["Measurement Studio", "Inspection Station Setup", "Inspection History", "More tools"]:
+        app.radio(key="page").set_value(page).run(timeout=60)
         assert not app.exception, f"Streamlit page {page!r} raised: {app.exception}"
+    for tool in ["Product Catalog", "Product Standards", "Analytics", "Accuracy Validation",
+                 "Frigate Cameras", "Reference Shape", "Settings"]:
+        app.selectbox(key="additional_tool").set_value(tool).run(timeout=60)
+        assert not app.exception, f"Streamlit tool {tool!r} raised: {app.exception}"
     engine.dispose()
 
 
@@ -546,8 +545,8 @@ def test_product_variant_and_approved_standard_can_be_created_in_ui(tmp_path, mo
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
 
     app = AppTest.from_file("app.py").run(timeout=60)
-    nav = next(w for w in app.radio if w.label == "Navigate")
-    app = nav.set_value("Product Catalog").run(timeout=60)
+    app.radio(key="page").set_value("More tools").run(timeout=60)
+    app.selectbox(key="additional_tool").set_value("Product Catalog").run(timeout=60)
     next(w for w in app.text_input if w.label.startswith("Item Code")).set_value("UI-ITEM-1")
     next(w for w in app.text_input if w.label.startswith("Product Name *")).set_value("UI Workflow Product")
     app = next(w for w in app.button if w.label == "Create Product").click().run(timeout=60)
@@ -557,8 +556,7 @@ def test_product_variant_and_approved_standard_can_be_created_in_ui(tmp_path, mo
     app = next(w for w in app.button if w.label == "Add Variant").click().run(timeout=60)
     assert not app.exception
 
-    nav = next(w for w in app.radio if w.label == "Navigate")
-    app = nav.set_value("Product Standards").run(timeout=60)
+    app.selectbox(key="additional_tool").set_value("Product Standards").run(timeout=60)
     next(w for w in app.text_input if w.label.startswith("Standard Name *")).set_value("UI Workflow Standard")
     app = next(w for w in app.button if w.label == "Create Specification (Draft)").click().run(timeout=60)
     assert not app.exception

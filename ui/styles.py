@@ -10,30 +10,22 @@ def inject_css() -> None:
         """
         <style>
         [data-testid="stSidebar"] {
-            background: #0f172a;
-            color: #e2e8f0;
-        }
-        [data-testid="stSidebar"] p,
-        [data-testid="stSidebar"] label,
-        [data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
-            color: #e2e8f0;
+            background: #e8edf4;
+            color: #142033;
         }
         [data-testid="stSidebar"] [data-testid="stRadio"] label {
             padding: 0.35rem 0.55rem;
             border-radius: 8px;
         }
         [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) {
-            background: #115e59;
-            color: #ffffff;
-            outline: 2px solid #5eead4;
+            background: #ccfbf1;
+            color: #134e4a;
+            outline: 2px solid #0f766e;
             outline-offset: 1px;
         }
         [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) p {
-            color: #ffffff;
+            color: #134e4a;
             font-weight: 700;
-        }
-        [data-testid="stSidebar"] hr {
-            border-color: #334155;
         }
         .block-container {
             padding-top: 1.4rem;

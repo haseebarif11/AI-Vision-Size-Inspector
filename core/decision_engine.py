@@ -238,6 +238,8 @@ def evaluate_inspection(
     actual_measurements: dict[str, float | None],
     calibrated: bool = True,
     measurement_sources: dict[str, str] | None = None,
+    *,
+    exact_names: bool = False,
 ) -> InspectionDecision:
     """Evaluate full set of dimensions against the specification."""
     sources = measurement_sources or {}
@@ -250,7 +252,7 @@ def evaluate_inspection(
 
     for dim in dimensions:
         spec_unit = unit_for_dimension(dim.dimension_name, getattr(dim, "unit", "cm"))
-        matched_key = match_dimension_key(dim.dimension_name, available_keys)
+        matched_key = dim.dimension_name if exact_names else match_dimension_key(dim.dimension_name, available_keys)
         actual_val = actual_measurements.get(matched_key) if matched_key else None
         if matched_key is not None and unit_for_dimension(matched_key) != spec_unit:
             actual_val = None

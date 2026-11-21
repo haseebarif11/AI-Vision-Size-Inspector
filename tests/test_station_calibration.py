@@ -427,3 +427,24 @@ def test_grid_calibration_rejects_missing_and_ambiguous_intersections():
     profile = calibrate_grid(blank, 8, 6, 2.0)
     assert not profile.valid
     assert profile.pixels_per_cm is None
+
+
+def test_grid_calibration_keeps_object_outside_printed_pattern_in_a_tilted_frame():
+    from core.measurement_models import SegmentationParams
+    from core.pipeline import inspect_frame
+
+    board = _synthetic_chessboard()
+    plane = np.full((400, 760, 3), 255, dtype=np.uint8)
+    plane[40:40 + board.shape[0], :board.shape[1]] = board
+    cv2.rectangle(plane, (470, 105), (670, 205), (30, 30, 30), cv2.FILLED)
+    source = np.float32([[0, 0], [759, 0], [759, 399], [0, 399]])
+    target = np.float32([[80, 20], [700, 65], [745, 365], [15, 385]])
+    frame = cv2.warpPerspective(plane, cv2.getPerspectiveTransform(source, target), (760, 400),
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+    profile = calibrate_grid(frame, 8, 6, 2.0)
+    assert profile.valid, profile.validation_messages
+    _, bundle = inspect_frame(frame, SegmentationParams(), profile, source_name="tilted-grid", camera_id=None)
+    assert bundle.segmentation.accuracy_claim, bundle.segmentation.message
+    assert bundle.segmentation.object_count == 1
+    assert bundle.geometry.rotated_length_cm == pytest.approx(10.0, abs=0.2)
+    assert bundle.geometry.rotated_width_cm == pytest.approx(5.0, abs=0.2)

@@ -43,6 +43,7 @@ def calibrate_two_point(
     source: str = "manual-two-point",
     image_size: tuple[int, int] | None = None,
     timestamp: str | None = None,
+    exclude_reference_object: bool = False,
 ) -> CalibrationProfile:
     """Scale from one known length. Perspective is not corrected."""
 
@@ -52,21 +53,31 @@ def calibrate_two_point(
     points = _two_points(p1, p2, messages)
     if points is None:
         valid = False
+    elif image_size is not None and any(
+        not (0 <= x < image_size[0] and 0 <= y < image_size[1]) for x, y in points
+    ):
+        valid = False
+        messages.append("Both reference points must be inside the captured image.")
     length = _positive("Reference length", distance_cm, messages)
     if length is None:
         valid = False
     if valid and points is not None and length is not None:
         pixel_length = euclidean(points[0], points[1])
-        if pixel_length < 2.0:
+        if not math.isfinite(pixel_length) or pixel_length < 2.0:
             valid = False
             messages.append(
                 "The two reference points are too close together. Click the ends of a longer known length."
             )
         else:
-            pixels_per_cm = pixel_length / length
-            messages.append(
-                "Two-point scale is valid only where the reference and the object are on a fronto-parallel plane. Perspective was not corrected."
-            )
+            scale = pixel_length / length
+            if math.isfinite(scale) and scale > 0:
+                pixels_per_cm = scale
+                messages.append(
+                    "Two-point scale is valid only where the reference and the object are on a fronto-parallel plane. Perspective was not corrected."
+                )
+            else:
+                valid = False
+                messages.append("The reference length is outside the supported range for this pixel span.")
     width = image_size[0] if image_size else None
     height = image_size[1] if image_size else None
     profile = _profile(
@@ -88,6 +99,7 @@ def calibrate_two_point(
         timestamp=timestamp,
         notes="Manual two-point reference.",
     )
+    profile.exclude_reference_object = exclude_reference_object
     logger.info("Two-point calibration valid=%s ppc=%s", profile.valid, profile.pixels_per_cm)
     return profile
 
@@ -139,14 +151,11 @@ def calibrate_rectangle(
         return _invalid_rectangle(method, messages, corners, width, height, camera_id, source, image_size, timestamp)
 
     ppc = _suggest_pixels_per_cm(parsed, width, height)
-    out_w = max(2, int(round(width * ppc)))
-    out_h = max(2, int(round(height * ppc)))
-    scale = min(1.0, MAX_RECTIFIED_EDGE / float(max(out_w, out_h)))
-    ppc *= scale
-    out_w = max(2, int(round(width * ppc)))
-    out_h = max(2, int(round(height * ppc)))
+    ppc = min(ppc, (MAX_RECTIFIED_EDGE - 1) / max(width, height))
+    span_w, span_h = width * ppc, height * ppc
+    out_w, out_h = math.ceil(span_w) + 1, math.ceil(span_h) + 1
     destination = np.array(
-        [[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]],
+        [[0, 0], [span_w, 0], [span_w, span_h], [0, span_h]],
         dtype=np.float32,
     )
     homography = cv2.getPerspectiveTransform(parsed.astype(np.float32), destination)
@@ -164,7 +173,7 @@ def calibrate_rectangle(
     if method == "aruco":
         messages.append("ArUco corners define the marker plane. The printed marker size must be the black outer square, in centimetres.")
 
-    return _profile(
+    profile = _profile(
         method=method,
         valid=True,
         pixels_per_cm=float(ppc),
@@ -183,6 +192,16 @@ def calibrate_rectangle(
         timestamp=timestamp,
         notes=f"{method} reference {width:.4g} cm by {height:.4g} cm.",
     )
+    if method == "aruco" and image_size is not None:
+        # Cover the quiet zone on the printable marker as well as its black square.
+        margin = 0.16 * min(span_w, span_h)
+        printed = np.array([[-margin, -margin], [span_w + margin, -margin],
+                            [span_w + margin, span_h + margin], [-margin, span_h + margin]], dtype=np.float64)
+        exclusion = cv2.perspectiveTransform(printed.reshape(-1, 1, 2), np.linalg.inv(homography)).reshape(-1, 2)
+        if not _extend_to_frame(profile, exclusion):
+            messages.append("The marker pose cannot rectify the full frame. Move the camera closer to overhead.")
+            return _invalid_rectangle(method, messages, corners, width, height, camera_id, source, image_size, timestamp)
+    return profile
 
 
 def calibrate_fixed_table(
@@ -277,7 +296,7 @@ def calibrate_grid(
     border = np.array([refined[0], refined[grid_columns - 1], refined[-1], refined[-grid_columns]], dtype=np.float32)
     width_cm = (grid_columns - 1) * float(spacing)
     height_cm = (grid_rows - 1) * float(spacing)
-    return _profile(
+    profile = _profile(
         method=method, valid=True, pixels_per_cm=float(ppc),
         homography=homography.astype(float).tolist(), output_size=(out_w, out_h),
         reference_width_cm=width_cm, reference_height_cm=height_cm,
@@ -287,6 +306,37 @@ def calibrate_grid(
         image_width=size[0], image_height=size[1], perspective_corrected=True,
         timestamp=None, notes=f"Chessboard grid {grid_columns}×{grid_rows} inner intersections at {spacing:g} cm spacing; RMS residual {residual:.3f} px.",
     )
+    step = float(spacing) * ppc
+    # The printed pattern extends one square beyond the outer inner intersections.
+    printed = np.array([[-step, -step], [grid_columns * step, -step],
+                        [grid_columns * step, grid_rows * step], [-step, grid_rows * step]], dtype=np.float64)
+    exclusion = cv2.perspectiveTransform(printed.reshape(-1, 1, 2), np.linalg.inv(homography)).reshape(-1, 2)
+    if not _extend_to_frame(profile, exclusion):
+        return invalid("The grid pose cannot rectify the full frame. Move the camera closer to overhead.")
+    return profile
+
+
+def _extend_to_frame(profile: CalibrationProfile, exclusion: np.ndarray) -> bool:
+    """Translate and size the rectified canvas to include the reference and the object beside it."""
+    width, height = profile.image_width, profile.image_height
+    corners = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], dtype=np.float64)
+    matrix = np.asarray(profile.homography, dtype=np.float64)
+    depths = corners @ matrix[2, :2] + matrix[2, 2]
+    # A vanishing line through (or very near) the image gives an unbounded projection.
+    if np.any(depths * depths[0] <= 0) or np.min(np.abs(depths)) < 0.05 * np.max(np.abs(depths)):
+        return False
+    mapped = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), matrix).reshape(-1, 2)
+    low, high = mapped.min(axis=0), mapped.max(axis=0)
+    span = high - low
+    if not np.isfinite(span).all() or np.min(span) < 2:
+        return False
+    scale = min(1.0, (MAX_RECTIFIED_EDGE - 1) / float(span.max()))
+    translate = np.array([[scale, 0, -low[0] * scale], [0, scale, -low[1] * scale], [0, 0, 1]])
+    profile.homography = (translate @ matrix).tolist()
+    profile.output_size = tuple(int(math.ceil(edge)) + 1 for edge in span * scale)
+    profile.pixels_per_cm *= scale
+    profile.reference_exclusion_points = [(float(x), float(y)) for x, y in exclusion]
+    return True
 
 
 def aruco_available() -> bool:
@@ -396,7 +446,7 @@ def rectify(image: np.ndarray, profile: CalibrationProfile) -> np.ndarray:
             )
     matrix = np.asarray(profile.homography, dtype=np.float64)
     out_w, out_h = profile.output_size
-    warped = cv2.warpPerspective(image, matrix, (int(out_w), int(out_h)))
+    warped = cv2.warpPerspective(image, matrix, (int(out_w), int(out_h)), borderMode=cv2.BORDER_REPLICATE)
     return warped
 
 

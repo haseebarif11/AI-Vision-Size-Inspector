@@ -1,74 +1,65 @@
-"""Build a portable source-and-data ZIP without local environments or secrets."""
+"""Build a portable release ZIP from an explicit source and example allowlist."""
 
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
-EXCLUDED_DIRS = {
-    ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"
-}
-EXCLUDED_NAMES = {".env", "secrets.toml"}
-EXCLUDED_RUNTIME_DIR_PREFIXES = (".validation_runtime_", ".share_zip_validation_")
-EXCLUDED_PROJECT_DIRS = {
-    "data/calibration", "data/inspections", "data/output", "data/references", "data/reports"
-}
-EXCLUDED_PROJECT_FILES = {
-    "data/inspection_desk.db",
-    "FINAL_VERIFIED_ACCEPTANCE_REPORT.md",
-}
+DOCUMENTS = (
+    "README.md", "USER_GUIDE.md", "INSTALLATION_WINDOWS.md", "FRIGATE_SETUP.md",
+    "TEST_RESULTS.md", "REMAINING_VALIDATION_REPORT.md", "UI_CALIBRATION_FIX_REPORT.md",
+    "GARMENT_UPGRADE_AUDIT.md", "GARMENT_IMPLEMENTATION_PLAN.md", "REPOSITORY_LICENSE_COMPARISON.md",
+    "GARMENT_WORKFLOW.md", "GARMENT_VALIDATION_REPORT.md", "GARMENT_MODEL_TECHNICAL_AUDIT.md",
+    "GARMENT_MODEL_IMPLEMENTATION_PLAN.md", "GARMENT_MODEL_SETUP.md",
+)
+SOURCE_DIRS = ("config", "core", "database", "scripts", "tests", "ui")
+STATIC = (
+    "app.py", ".env.example", ".gitattributes", ".gitignore", ".streamlit/config.toml",
+    "requirements.txt", "requirements-models.txt", "pytest.ini", "docker-compose.frigate.yml",
+    "frigate/config/config.yml.example", "examples/garment-model-manifest.json.example",
+)
+
+
+def release_files(root: Path) -> list[Path]:
+    candidates = [root / name for name in (*STATIC, *DOCUMENTS)]
+    for folder in SOURCE_DIRS:
+        candidates.extend((root / folder).glob("*.py"))
+    candidates.extend((root / "data/samples").glob("synthetic_*.png"))
+    for category in ("shirt", "trouser"):
+        for extension in ("csv", "json"):
+            candidates.append(root / "examples" / "size_charts" / f"{category}-NON-PRODUCTION-EXAMPLE.{extension}")
+    return sorted(path for path in candidates if path.is_file() and not path.is_symlink()
+                  and path.resolve().is_relative_to(root))
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--output",
-        default="AI Vision Size Inspector - Complete Project.zip",
-        help="ZIP path, relative to the project root unless absolute.",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", default="AI Vision Size Inspector - Garment Upgrade.zip")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    output = Path(args.output)
-    if not output.is_absolute():
-        output = root / output
-    output = output.resolve()
-
-    files = []
-    for directory, subdirs, filenames in os.walk(root):
-        folder = Path(directory)
-        relative_folder = folder.relative_to(root).as_posix()
-        if relative_folder in EXCLUDED_PROJECT_DIRS:
-            subdirs[:] = []
-            continue
-        subdirs[:] = sorted(
-            name for name in subdirs
-            if name not in EXCLUDED_DIRS
-            and not name.startswith(EXCLUDED_RUNTIME_DIR_PREFIXES)
-        )
-        for filename in filenames:
-            path = folder / filename
-            relative = path.relative_to(root).as_posix()
-            if (
-                path.resolve() == output
-                or path.name in EXCLUDED_NAMES
-                or path.name.endswith((".pyc", ".log"))
-                or relative in EXCLUDED_PROJECT_FILES
-                or relative.startswith("data/inspection_desk.db-")
-                or (relative.startswith("data/calibration/") and path.suffix.lower() == ".json")
-            ):
-                continue
-            # Don't carry the superseded archive inside the replacement release.
-            if path.suffix.lower() == ".zip":
-                continue
-            files.append((path, relative))
-
+    output = (root / args.output).resolve()
+    if output.suffix.lower() != ".zip":
+        parser.error("The output must be a ZIP file.")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
-        for path, relative in sorted(files, key=lambda item: item[1].lower()):
-            archive.write(path, f"{root.name}/{relative}")
+    files = release_files(root)
+    if not (root / "app.py").is_file() or not files:
+        raise OSError("The project source could not be located.")
+
+    with NamedTemporaryFile(dir=output.parent, suffix=".zip", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
+            for path in files:
+                archive.write(path, f"AI Vision Size Inspector/{path.relative_to(root).as_posix()}")
+        with ZipFile(temporary) as archive:
+            if archive.testzip() is not None:
+                raise OSError("The new ZIP failed its archive integrity check.")
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
     print(f"Created {output} with {len(files)} project files")
 
 

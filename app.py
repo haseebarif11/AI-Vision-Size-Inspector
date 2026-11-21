@@ -5,15 +5,13 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import PROJECT_ROOT, configure_logging, load_settings
-from database.engine import get_db_session, init_db
+from database.engine import init_db
 from ui.pages import (
     render_analytics,
     render_accuracy_validation,
     render_frigate_setup,
     render_reference_shape,
-    render_volume_estimator,
     render_history,
-    render_overview,
     render_products,
     render_settings,
     render_standards,
@@ -23,17 +21,18 @@ from ui.studio import render_studio
 from ui.styles import inject_css
 
 PAGES = [
-    "Overview",
     "Measurement Studio",
     "Inspection Station Setup",
+    "Inspection History",
+    "More tools",
+]
+TOOLS = [
     "Product Catalog",
     "Product Standards",
-    "Inspection History",
     "Analytics",
     "Accuracy Validation",
     "Frigate Cameras",
     "Reference Shape",
-    "Cuboid Volume Calculator",
     "Settings",
 ]
 
@@ -67,13 +66,10 @@ def main() -> None:
         st.session_state.source_name = None
         st.session_state.camera_id = None
 
-    _sidebar()
-    page = st.session_state.page
+    page = _sidebar()
     if page != "Measurement Studio" and st.session_state.get("remote_preview_active"):
         st.session_state.remote_preview_active = False
-    if page == "Overview":
-        render_overview()
-    elif page == "Measurement Studio":
+    if page == "Measurement Studio":
         render_studio()
     elif page == "Inspection Station Setup":
         render_station_setup()
@@ -91,28 +87,18 @@ def main() -> None:
         render_frigate_setup()
     elif page == "Reference Shape":
         render_reference_shape()
-    elif page == "Cuboid Volume Calculator":
-        render_volume_estimator()
     else:
         render_settings()
 
 
-def _sidebar() -> None:
-    st.sidebar.markdown("### Inspection desk")
-    st.sidebar.caption("Planar measurement · local · Day 2 Quality Control")
-    st.sidebar.radio("Navigate", PAGES, key="page", label_visibility="collapsed")
-    st.sidebar.divider()
-    calibration = st.session_state.get("calibration")
-    if calibration is not None and calibration.valid:
-        st.sidebar.markdown(f"**Calibrated**  \n{calibration.method}")
-    else:
-        st.sidebar.markdown("**UNCALIBRATED**  \nCentimetres are hidden")
-    frame = st.session_state.get("captured_bgr")
-    if frame is None:
-        st.sidebar.caption("No frame loaded")
-    else:
-        st.sidebar.caption(f"Frame {frame.shape[1]}×{frame.shape[0]}")
-    st.sidebar.caption("Depth, volume, and thickness are not measured from one RGB frame.")
+def _sidebar() -> str:
+    st.sidebar.markdown("### Size Inspector")
+    if st.session_state.get("page") not in (None, *PAGES):
+        st.session_state.page = PAGES[0]
+    page = st.sidebar.radio("Navigate", PAGES, key="page", label_visibility="collapsed")
+    if page == "More tools":
+        return st.sidebar.selectbox("Tool", TOOLS, key="additional_tool")
+    return page
 
 
 if __name__ == "__main__":

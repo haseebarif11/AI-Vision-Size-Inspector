@@ -8,11 +8,13 @@ from typing import Any
 from sqlalchemy import (
     Boolean,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -118,6 +120,7 @@ class MeasurementSpecification(Base):
         order_by="SpecificationDimension.id",
     )
     inspections = relationship("Inspection", back_populates="specification")
+    garment_chart_entry = relationship("GarmentChartEntry", uselist=False, back_populates="specification")
 
     @property
     def is_approved(self) -> bool:
@@ -313,6 +316,7 @@ class Inspection(Base):
     calibration_profile = relationship("CalibrationProfileRecord", back_populates="inspections")
     station = relationship("InspectionStation")
     station_calibration_profile = relationship("StationCalibrationProfile")
+    garment_evidence = relationship("GarmentInspectionEvidence", uselist=False, cascade="all, delete-orphan")
     measurements = relationship(
         "InspectionMeasurement",
         back_populates="inspection",
@@ -350,6 +354,51 @@ class InspectionMeasurement(Base):
             f"<InspectionMeasurement(name='{self.dimension_name}', "
             f"actual={self.actual_cm}, expected={self.expected_cm}, status='{self.status}')>"
         )
+
+
+class GarmentChart(Base):
+    __tablename__ = "garment_charts"
+    __table_args__ = (UniqueConstraint("product_id", "code", "version"),)
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="RESTRICT"), nullable=False)
+    code = Column(String(64), nullable=False)
+    version = Column(String(32), nullable=False)
+    category = Column(String(16), nullable=False, index=True)
+    effective_date = Column(Date, nullable=False)
+    approved_by = Column(String(128), nullable=False)
+    approved_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    protocol = Column(JSON, nullable=False)
+    metadata_snapshot = Column(JSON, nullable=False)
+
+    product = relationship("Product")
+    entries = relationship("GarmentChartEntry", order_by="GarmentChartEntry.id")
+
+
+class GarmentChartEntry(Base):
+    __tablename__ = "garment_chart_entries"
+    __table_args__ = (UniqueConstraint("chart_id", "size"),)
+
+    id = Column(Integer, primary_key=True)
+    chart_id = Column(Integer, ForeignKey("garment_charts.id", ondelete="RESTRICT"), nullable=False)
+    specification_id = Column(Integer, ForeignKey("measurement_specifications.id", ondelete="RESTRICT"),
+                              unique=True, nullable=False)
+    size = Column(String(32), nullable=False)
+    sku = Column(String(64), nullable=False)
+
+    specification = relationship("MeasurementSpecification", back_populates="garment_chart_entry")
+
+
+class GarmentInspectionEvidence(Base):
+    __tablename__ = "garment_inspection_evidence"
+
+    inspection_id = Column(Integer, ForeignKey("inspections.id", ondelete="CASCADE"), primary_key=True)
+    chart_id = Column(Integer, ForeignKey("garment_charts.id", ondelete="RESTRICT"), nullable=False)
+    category = Column(String(16), nullable=False, index=True)
+    declared_size = Column(String(32), nullable=False)
+    suggested_size = Column(String(32), nullable=True)
+    match_status = Column(String(32), nullable=False)
+    snapshot = Column(JSON, nullable=False)
 
 
 class AccuracySample(Base):
