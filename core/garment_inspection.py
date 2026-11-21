@@ -116,8 +116,11 @@ class ModelReviewEvidence:
 def proposal_review_issue(name, pom, proposal):
     if pom.path:
         return "Trace and confirm the actual visible sewn seam. Outline guides cannot establish seam length."
+    if proposal.evidence == "CONTOUR" and name.startswith("sleeve_length_"):
+        return "Review required. Verify the visible shoulder seam and outer cuff, or mark both points manually."
     if proposal.evidence == "CONTOUR" and name in {
-            "chest_width", "body_length", "neck_width", "upper_thigh_width", "knee_width"}:
+            "chest_width", "body_length", "neck_width",
+            "upper_thigh_width", "knee_width"}:
         return "Use a named model landmark or mark the protocol reference manually. The contour is a guide."
     return None
 
@@ -197,11 +200,16 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
         evidence[name] = {
             "instruction": pom.instruction, "path": pom.path, "view_required": pom.view,
             **settings, "unit": "cm", "actual_cm": value, "status": status, "reason": reason,
+            "actual_px": measure_path(points, 1.0, circumference=settings["basis"] == "double_flat")
+            if points and source != "UNAVAILABLE" else None,
+            "proposed_px": measure_path(proposal.points, 1.0, circumference=settings["basis"] == "double_flat")
+            if proposal.points else None,
             "proposal_provider": proposal.provider if proposal.points else None,
             "proposal_evidence": proposal.evidence if proposal.points else None,
             "accepted_evidence": ("MANUAL_VISIBLE_SEAM" if pom.path else ("MANUAL_POINTS" if source == "MANUAL"
                                   else proposal.evidence)) if source != "UNAVAILABLE" else None,
             "proposed_landmarks": _landmarks(pom, proposal.points, "AUTO", "PROPOSED", proposal.confidence),
+            "outline_guide_landmarks": {key: list(point) for key, point in proposal.guide_landmarks},
             "landmarks": _landmarks(pom, points, review.method, status, scores) if points else [],
             "manual_offset_reference": ({"x": review.anchor[0], "y": review.anchor[1], "method": "MANUAL",
                                          "review_status": status, "confidence": None,
@@ -242,6 +250,9 @@ def garment_overlay(outline: Outline, chart_category, decision, evidence, scale,
         points = (row["landmarks"] if layers == "Reviewed" else row["proposed_landmarks"]
                   if layers == "Proposed" else row["landmarks"] or row["proposed_landmarks"])
         color = {"PASS": (125, 255, 145), "FAIL": (130, 155, 255)}.get(dim.status, (110, 225, 255))
+        if layers != "Reviewed" and (focus is None or focus == dim.dimension_name):
+            for landmark in row.get("outline_guide_landmarks", {}).values():
+                cv2.circle(canvas, tuple(round(v) for v in landmark), 5, (200, 90, 255), 2, cv2.LINE_AA)
         if points:
             pixels = np.array([[round(p["x"]), round(p["y"])] for p in points], np.int32)
             cv2.polylines(canvas, [pixels], False, (18, 18, 18), 5, cv2.LINE_AA)

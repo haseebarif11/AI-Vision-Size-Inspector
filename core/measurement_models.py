@@ -187,6 +187,8 @@ class Measurement:
     quality_note: str
     points: list[tuple[float, float]] | None = None
     unit_note: str = ""
+    landmarks: dict[str, tuple[float, float]] = field(default_factory=dict)
+    landmark_methods: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -261,6 +263,7 @@ class InspectionBundle:
     calibrated: bool
     perspective_corrected: bool
     warnings: list[str] = field(default_factory=list)
+    garment_category: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -274,6 +277,7 @@ class InspectionBundle:
             "measurement_allowed": self.segmentation.measurement_allowed,
             "accuracy_claim": self.segmentation.accuracy_claim,
             "geometry": None if self.geometry is None else self.geometry.to_dict(),
+            "garment_category": self.garment_category,
             "garment": [item.to_dict() for item in self.garment],
             "calibration_method": self.calibration_method,
             "calibrated": self.calibrated,

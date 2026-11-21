@@ -261,6 +261,13 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
             issue = proposal_review_issue(name, pom, proposal)
             if issue:
                 st.caption(issue)
+                if (name in {"sleeve_length_left", "sleeve_length_right"}
+                        and proposal.evidence == "CONTOUR" and len(proposal.points) == 2):
+                    verified = st.checkbox("Both proposed points match the visible shoulder seam and outer cuff.",
+                                           key=f"garment_mark_verify_{name}")
+                    if st.button("Use verified sleeve points", key=f"garment_mark_verify_apply_{name}",
+                                 disabled=not verified):
+                        _review_event(work, name, Review("MANUAL", proposal.points))
             elif st.button("Accept proposed points", key=f"garment_mark_auto_{name}"):
                 _review_event(work, name, Review("AUTO"))
         if st.button("Mark unavailable", key=f"garment_mark_missing_{name}"):
@@ -305,7 +312,8 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
             st.dataframe([{"Landmark": key, "X (px)": item.xy[0], "Y (px)": item.xy[1], "Score": item.score}
                           for key, item in work["named"].items()], hide_index=True, use_container_width=True)
     st.dataframe([
-        {"POM": d.dimension_name, "Required": d.required, "Actual (cm)": d.actual_cm, "Target (cm)": d.target_cm,
+        {"POM": d.dimension_name, "Required": d.required, "Proposal (px)": evidence[d.dimension_name]["proposed_px"],
+         "Actual (px)": evidence[d.dimension_name]["actual_px"], "Actual (cm)": d.actual_cm, "Target (cm)": d.target_cm,
          "Lower limit (cm)": d.lower_limit_cm, "Upper limit (cm)": d.upper_limit_cm,
          "Deviation (cm)": d.signed_deviation_cm, "Result": d.status, "Method": d.measurement_source,
          "Review": evidence[d.dimension_name]["status"], "Reason": evidence[d.dimension_name]["reason"]}

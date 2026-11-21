@@ -19,6 +19,7 @@ class AnnotationOptions:
     rotated_box: bool = True
     orientation: bool = True
     labels: bool = True
+    show_both_units: bool = False
 
 
 def annotate(
@@ -57,7 +58,7 @@ def annotate(
         cv2.circle(canvas, center, 4, (20, 20, 20), -1)
         cv2.circle(canvas, center, 2, (240, 240, 240), -1)
     if opts.measurements and measurements:
-        _draw_measurements(canvas, measurements, opts.labels)
+        _draw_measurements(canvas, measurements, opts.labels, opts.show_both_units)
     return canvas
 
 
@@ -110,32 +111,52 @@ def _draw_orientation(canvas: np.ndarray, centroid: tuple[float, float], angle_d
     cv2.arrowedLine(canvas, start, end, (20, 180, 220), 2, tipLength=0.2)
 
 
-def _draw_measurements(canvas: np.ndarray, measurements: list[Measurement], labels: bool) -> None:
+def _draw_measurements(canvas: np.ndarray, measurements: list[Measurement], labels: bool, both_units: bool) -> None:
     occupied: list[tuple[int, int, int, int]] = []
+    measurement_lines: list[tuple[int, int, int, int]] = []
+    pending_labels = []
     font_scale = max(0.45, min(0.75, canvas.shape[1] / 1400))
     for item in measurements:
         if not item.points or len(item.points) < 2 or item.value_px is None:
             continue
-        p1 = (int(round(item.points[0][0])), int(round(item.points[0][1])))
-        p2 = (int(round(item.points[1][0])), int(round(item.points[1][1])))
-        cv2.circle(canvas, p1, 4, (200, 90, 20), -1)
-        cv2.circle(canvas, p2, 4, (200, 90, 20), -1)
-        # Dark outline plus bright core remains visible on pale and dark fabric,
-        # mask fills, and calibration overlays. Color distinguishes dimensions.
+        points = [(round(x), round(y)) for x, y in item.points]
+        vertices = np.asarray(points, dtype=np.int32)
+        # Dark outline plus bright core remains visible on pale and dark fabric.
         line_colour = (30, 220, 250) if "width" in item.label.lower() else (255, 180, 30)
-        cv2.line(canvas, p1, p2, (10, 10, 10), 5, cv2.LINE_AA)
-        cv2.line(canvas, p1, p2, line_colour, 2, cv2.LINE_AA)
+        cv2.polylines(canvas, [vertices], False, (10, 10, 10), 5, cv2.LINE_AA)
+        if item.method == "REVIEW_REQUIRED":
+            line_colour = (220, 125, 245)
+        cv2.polylines(canvas, [vertices], False, line_colour, 2, cv2.LINE_AA)
+        for point in (points[0], points[-1]):
+            cv2.circle(canvas, point, 5, (15, 15, 15), -1, cv2.LINE_AA)
+            cv2.circle(canvas, point, 3, line_colour, -1, cv2.LINE_AA)
+        for x, y in item.landmarks.values():
+            cv2.circle(canvas, (round(x), round(y)), 5, (200, 90, 255), 2, cv2.LINE_AA)
         if not labels:
             continue
-        text = _label_text(item)
+        for (x1, y1), (x2, y2) in zip(points, points[1:]):
+            steps = max(1, int(np.ceil(np.hypot(x2 - x1, y2 - y1) / 12)))
+            line = np.rint(np.linspace((x1, y1), (x2, y2), steps + 1)).astype(int)
+            for start, end in zip(line, line[1:]):
+                left, top = np.minimum(start, end) - 2
+                right, bottom = np.maximum(start, end) + 2
+                measurement_lines.append((left, top, right, bottom))
+        text = _label_text(item, both_units=both_units)
+        middle = len(points) // 2
+        p1, p2 = points[middle - 1], points[middle]
         origin = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
-        _put_label(canvas, text, origin, occupied, font_scale)
+        pending_labels.append((text, origin))
+    for text, origin in pending_labels:
+        _put_label(canvas, text, origin, occupied, font_scale, measurement_lines)
 
 
-def _label_text(item: Measurement) -> str:
+def _label_text(item: Measurement, *, both_units: bool = False) -> str:
+    if item.method == "REVIEW_REQUIRED" and item.value_px is not None:
+        return f"{item.label} ~{item.value_px:.0f} px [Review]"
     prefix = "~" if item.approximate else ""
     if item.physical_valid and item.value_cm is not None:
-        return f"{prefix}{item.label} {item.value_cm:.2f} cm"
+        pixels = f" ({item.value_px:.1f} px)" if both_units and item.value_px is not None else ""
+        return f"{prefix}{item.label} {item.value_cm:.2f} cm{pixels}"
     if item.value_px is not None:
         return f"{prefix}{item.label} {item.value_px:.0f} px"
     return item.label
@@ -147,16 +168,27 @@ def _put_label(
     origin: tuple[int, int],
     occupied: list[tuple[int, int, int, int]],
     font_scale: float,
+    measurement_lines: list[tuple[int, int, int, int]],
 ) -> None:
     font = cv2.FONT_HERSHEY_SIMPLEX
     (width, height), baseline = cv2.getTextSize(text, font, font_scale, 1)
-    x = int(np.clip(origin[0] + 6, 4, max(4, canvas.shape[1] - width - 6)))
-    y = int(np.clip(origin[1] - 8, height + 4, max(height + 4, canvas.shape[0] - 6)))
-    for _attempt in range(10):
-        box = (x, y - height, x + width, y + baseline)
-        if not any(_overlaps(box, other) for other in occupied):
-            break
-        y = min(canvas.shape[0] - 4, y + height + 6)
+    if width > canvas.shape[1] - 12:
+        font_scale *= max(1, canvas.shape[1] - 12) / width
+        (width, height), baseline = cv2.getTextSize(text, font, font_scale, 1)
+    right = origin[0] + 6
+    left = origin[0] - width - 6
+    starts = [int(np.clip(x, 4, max(4, canvas.shape[1] - width - 6))) for x in (right, left)]
+    x = starts[0]
+    low, high = height + 4, max(height + 4, canvas.shape[0] - baseline - 3)
+    step = height + baseline + 6
+    candidates = [origin[1] - 10, origin[1] + height + 10]
+    for offset in range(1, 5):
+        candidates.extend((candidates[0] - offset * step, candidates[1] + offset * step))
+    y = int(np.clip(candidates[0], low, high))
+    positions = ((x_pos, int(np.clip(y_pos, low, high))) for y_pos in candidates for x_pos in starts)
+    x, y = next(((x_pos, y_pos) for x_pos, y_pos in positions
+                 if not any(_overlaps((x_pos - 2, y_pos - height - 2, x_pos + width + 2, y_pos + baseline + 2), box)
+                            for box in (*occupied, *measurement_lines))), (x, y))
     cv2.rectangle(canvas, (x - 2, y - height - 2), (x + width + 2, y + baseline + 2), (255, 255, 255), -1)
     cv2.putText(canvas, text, (x, y), font, font_scale, (20, 40, 50), 1, cv2.LINE_AA)
     occupied.append((x - 2, y - height - 2, x + width + 2, y + baseline + 2))

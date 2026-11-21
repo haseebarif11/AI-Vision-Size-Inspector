@@ -10,16 +10,16 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 DOCUMENTS = (
     "README.md", "USER_GUIDE.md", "INSTALLATION_WINDOWS.md", "FRIGATE_SETUP.md",
-    "TEST_RESULTS.md", "REMAINING_VALIDATION_REPORT.md", "UI_CALIBRATION_FIX_REPORT.md",
-    "GARMENT_UPGRADE_AUDIT.md", "GARMENT_IMPLEMENTATION_PLAN.md", "REPOSITORY_LICENSE_COMPARISON.md",
-    "GARMENT_WORKFLOW.md", "GARMENT_VALIDATION_REPORT.md", "GARMENT_MODEL_TECHNICAL_AUDIT.md",
-    "GARMENT_MODEL_IMPLEMENTATION_PLAN.md", "GARMENT_MODEL_SETUP.md",
+    "GARMENT_WORKFLOW.md", "GARMENT_VALIDATION_REPORT.md", "GARMENT_MODEL_SETUP.md",
+    "REAL_GARMENT_MODEL_AUDIT.md", "REAL_MODEL_INTEGRATION_PLAN.md", "SLEEVE_MEASUREMENT_FIX_REPORT.md",
 )
 SOURCE_DIRS = ("config", "core", "database", "scripts", "tests", "ui")
 STATIC = (
     "app.py", ".env.example", ".gitattributes", ".gitignore", ".streamlit/config.toml",
     "requirements.txt", "requirements-models.txt", "pytest.ini", "docker-compose.frigate.yml",
     "frigate/config/config.yml.example", "examples/garment-model-manifest.json.example",
+    "data/samples/sleeve_validation/input.png", "data/samples/sleeve_validation/before.png",
+    "data/samples/sleeve_validation/after.png",
 )
 
 

@@ -1,16 +1,18 @@
 # Garment inspection
 
-In **Measurement Studio**, use **Capture** and **Calibrate**, then open **Garment inspection** and select **Analyze garment**. Uploads, camera snapshots, video frames and compatible station profiles use the existing studio controls.
+In **Measurement Studio**, use **Capture** and **Calibrate**, then open **Garment inspection** and select **Analyze garment**. Use an upload, camera snapshot, or video frame.
 
 1. Lay one garment upright on the table with the waistband or collar at the top, the full outline visible, and the sleeves or legs separated. Use a background that contrasts with the garment. Left and right refer to the sides of the working image. Use the view and orientation approved for that chart.
-2. For a per-image scale, enter an independently measured physical reference in **Calibrate** and confirm it on the garment tab. Two-point scale requires an overhead camera. For a station, use the active, independently verified profile for its matching camera and frame. A nominal printed target or paper size alone does not qualify.
+2. For a per-image scale, enter an independently measured physical reference in **Calibrate** and confirm it on the garment tab. Two-point scale requires an overhead camera.
 3. Confirm the category, visible side and condition of the garment. Enter a reason when correcting a conflicting category suggestion. If the garment appears clipped, merged, or overlaps another garment, retake the image. Select the catalog product, approved chart and declared SKU.
 4. Review all landmarks and paths on the garment image. Select a POM to accept supported points, place replacements, or mark the dimension unavailable. For a trouser rise, inseam or outseam, trace and confirm the actual visible sewn seam. For a manual offset POM, mark its reference point first and put both endpoints on the prescribed row. Back rise requires the back face and a visible seam. Use separate approved chart scopes if both sides must be inspected.
 5. Review the declared-size decision and size suggestion. Save with an operator name and optional batch. Open **Inspection History** to review the stored evidence or download its PDF. **Analytics** has garment breakdowns using the selected date range and batch.
 
 ## Automatic and manual measurement coverage
 
-The OpenCV baseline provides outline guides and can propose visible boundary widths. Chest, neck, body length, thigh and knee require protocol anchors from a compatible named landmark model or manual selection. Shoulder/sleeve joins also require named model landmarks or manual points. Trouser rises, inseam and outseam require a confirmed manual trace of the actual seam. The application withholds unreviewed or unavailable points from the physical decision. There is no numeric confidence for contour rules.
+The OpenCV baseline provides outline guides and can propose visible boundary widths. Chest, neck, body length, thigh and knee require protocol anchors from a compatible named landmark model or manual selection. For a sleeve guide, select the sleeve and verify that both proposed points match the visible shoulder seam and outer cuff, or mark the correct endpoints manually. Trouser rises, inseam and outseam require a confirmed manual trace of the actual seam. The application withholds unreviewed or unavailable points from the physical decision. There is no numeric confidence for contour rules.
+
+For shirts, use the image-left and image-right sides. The optional chart identifiers for opening width are `sleeve_opening_width_left` and `sleeve_opening_width_right`. Use a direct flat width from the outer cuff corner to the inner cuff corner. The existing `sleeve_length_left` and `sleeve_length_right` use a straight distance from shoulder seam join to outer cuff. If the manufacturer specifies a traced route along a visible sewn seam, approve `sleeve_seam_length_left` or `sleeve_seam_length_right` and trace the route manually. Set required status, targets, and tolerances from the manufacturer’s specification.
 
 The complete versioned POM definitions live in `core/garment_protocol.py`. Approve a chart only when its manufacturing procedure agrees with these definitions, including flange and seam placement, side choice and whether a width is direct or doubled.
 

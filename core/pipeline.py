@@ -12,7 +12,8 @@ import numpy as np
 
 from core.calibration import rectify
 from core.errors import VisionError
-from core.garment_measurement import estimate_garment
+from core.garment_measurement import estimate_garment, estimate_trousers
+from core.garment_outline import mask_rows, trouser_split
 from core.geometry import area, axis_aligned_box, centroid, four_sided_outline, perimeter, rotated_box, shape_descriptors
 from core.measurement_models import (
     UNCALIBRATED_BANNER,
@@ -94,6 +95,7 @@ def inspect_frame(
                      reference_line=reference_line)
     geometry = None
     garment: list[Measurement] = []
+    garment_category = None
     warnings: list[str] = []
     if calibration is None:
         warnings.append(f"{UNCALIBRATED_BANNER}: results are in pixels. Add a reference on the same plane before using centimetres.")
@@ -105,12 +107,14 @@ def inspect_frame(
         warnings.append(result.message)
     else:
         geometry = measure_geometry(result, calibration)
-        garment = estimate_garment(
-            result.mask,
-            result.contour,
-            calibration,
-            segmentation_reliable=result.accuracy_claim,
-        )
+        rows = mask_rows(result.mask) if result.accuracy_claim else {}
+        split = trouser_split(rows) if rows else None
+        if split is not None:
+            garment_category = "TROUSER"
+            garment = estimate_trousers(rows, split, calibration)
+        else:
+            garment = estimate_garment(result.mask, result.contour, calibration,
+                                       segmentation_reliable=result.accuracy_claim)
         if not result.accuracy_claim:
             warnings.append(result.message)
     bundle = InspectionBundle(
@@ -125,6 +129,7 @@ def inspect_frame(
         calibrated=calibration is not None and calibration.valid,
         perspective_corrected=bool(calibration and calibration.perspective_corrected),
         warnings=warnings,
+        garment_category=garment_category,
     )
     return working, bundle
 

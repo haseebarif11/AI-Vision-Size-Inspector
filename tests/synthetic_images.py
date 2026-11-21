@@ -83,6 +83,29 @@ def flat_shirt() -> np.ndarray:
     return image
 
 
+def shirt_with_visible_joins(*, long_sleeves: bool = False, missing_right_cuff: bool = False,
+                             smooth_shoulders: bool = False, asymmetric_sleeves: bool = False) -> np.ndarray:
+    image = white(400, 450)
+    left_sleeve = [(148, 149), (111, 168), (87, 135)]
+    right_sleeve = [(363, 135), (339, 168), (302, 149)]
+    if asymmetric_sleeves:
+        right_sleeve = [(370, 156), (338, 179), (302, 149)]
+    if long_sleeves:
+        left_sleeve = [(148, 151), (96, 258), (66, 240)]
+        right_sleeve = [(384, 239), (354, 257), (297, 153)]
+    if missing_right_cuff:
+        right_sleeve = [(384, 239), (297, 153)]
+    outline = np.array([
+        *([] if smooth_shoulders else [(150, 82)]),
+        (195, 74), (210, 97), (240, 97), (255, 74),
+        *([] if smooth_shoulders else [(300, 82)]),
+        *right_sleeve, (297, 206), (286, 267), (297, 338),
+        (153, 338), (163, 267), (153, 206), *left_sleeve,
+    ], dtype=np.int32)
+    cv2.fillPoly(image, [outline], (12, 12, 12))
+    return image
+
+
 def clipped_scene() -> np.ndarray:
     image = white(200, 240)
     cv2.rectangle(image, (0, 40), (80, 140), (10, 10, 10), thickness=-1)

@@ -9,6 +9,8 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from core.garment_measurement import estimate_garment
+from core.garment_outline import mask_rows, offset_span, row_span, trouser_paths, trouser_split
 from core.garment_protocol import POM, PROTOCOLS
 from core.geometry import touches_image_border
 from core.measurement_models import CalibrationProfile, SegmentationParams
@@ -25,6 +27,7 @@ class Proposal:
     provider: str = "opencv-outline-v1"
     evidence: str = "CONTOUR"
     reference: Point | None = None
+    guide_landmarks: tuple[tuple[str, Point], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,7 +247,7 @@ def _model_offset(name, settings, visible, rows, scale, provider):
         return None
     direction = -1 if name == "body_waist_width" else 1
     y = round(origin.xy[1] + direction * settings["offset_cm"] * scale)
-    points = _span(rows, y, leg=name in {"upper_thigh_width", "knee_width"})
+    points = row_span(rows, y, leg=name in {"upper_thigh_width", "knee_width"})
     return Proposal(points, provider=provider, evidence="NAMED_ANCHOR_AND_MASK", reference=origin.xy) if points else None
 
 
@@ -255,16 +258,6 @@ def valid_mask(mask: np.ndarray | None, shape: tuple[int, int]) -> bool:
     fraction = np.count_nonzero(binary) / binary.size
     return (0.002 <= fraction <= 0.88 and not touches_image_border(binary, margin=1)
             and cv2.connectedComponents(binary, connectivity=8)[0] == 2)
-
-
-def mask_rows(mask: np.ndarray) -> dict[int, list[tuple[int, int]]]:
-    """Inclusive foreground runs on each occupied row, in working coordinates."""
-    rows = {}
-    for y in np.flatnonzero(mask.any(axis=1)):
-        padded = np.pad(mask[y] != 0, 1)
-        changes = np.flatnonzero(padded[1:] != padded[:-1])
-        rows[int(y)] = [(int(a), int(b - 1)) for a, b in zip(changes[::2], changes[1::2])]
-    return rows
 
 
 def shirt_armholes(rows):
@@ -292,43 +285,27 @@ def shirt_armholes(rows):
     return None
 
 
-def trouser_split(rows):
-    """Find the top of a continuous central gap separating two upright legs."""
-    top, bottom = min(rows), max(rows)
-    height = bottom - top
-    if height < 40:
-        return None
-    solid = [r[0] for y, r in rows.items() if y <= top + height * 0.18 and len(r) == 1]
-    if len(solid) < height * 0.1:
-        return None
-    left, right = np.median(solid, axis=0)
-    width = right - left
-    if width < 20:
-        return None
-    for y in range(top + round(height * 0.18), top + round(height * 0.60)):
-        runs = rows.get(y, [])
-        if len(runs) != 2:
-            continue
-        gap_left, gap_right = runs[0][1], runs[1][0]
-        if not left + width * 0.20 < (gap_left + gap_right) / 2 < right - width * 0.20:
-            continue
-        end = bottom - max(3, round(height * 0.06))
-        if all(len(rows.get(i, [])) == 2 for i in range(y, end + 1)):
-            return y
-    return None
-
-
 def propose_landmarks(outline: Outline, category: str, view: str, protocol: dict,
                       scale: float | None, detector: LandmarkDetector | None = None):
     warnings = []
     if outline.mask is None:
         return {}, warnings
     rows = mask_rows(outline.mask)
+    sleeve_guides = {}
     if category == "SHIRT":
         paths = _shirt_paths(rows, protocol, scale)
+        sleeve_names = {name for name in protocol if name.startswith(("sleeve_length_", "sleeve_opening_width_"))}
+        if sleeve_names:
+            contours, _ = cv2.findContours(outline.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if len(contours) == 1:
+                sleeves = estimate_garment(outline.mask, contours[0], None, segmentation_reliable=True)
+                sleeve_guides = {item.name: Proposal(tuple(item.points), guide_landmarks=tuple(item.landmarks.items()))
+                                 for item in sleeves if item.name in sleeve_names and item.points}
     else:
-        paths = _trouser_paths(rows, protocol, scale)
+        split = trouser_split(rows)
+        paths = trouser_paths(rows, split, protocol, scale) if split is not None else {}
     proposals = {name: Proposal(points) for name, points in paths.items() if name in protocol}
+    proposals.update(sleeve_guides)
     if detector is not None:
         try:
             inferred = detector.predict(outline.image.copy(), outline.mask.copy(), category, view, protocol, scale)
@@ -348,34 +325,19 @@ def propose_landmarks(outline: Outline, category: str, view: str, protocol: dict
     return proposals, warnings
 
 
-def _span(rows, y, *, leg=False):
-    runs = rows.get(int(y), [])
-    if len(runs) != (2 if leg else 1):
-        return None
-    left, right = runs[0]
-    return ((left, y), (right, y)) if right - left >= 2 else None
-
-
-def _offset_span(rows, name, settings, scale, origin, *, leg=False, direction=1):
-    if name not in settings or scale is None:
-        return None
-    amount = settings[name]["offset_cm"] * scale
-    return _span(rows, origin + direction * round(amount), leg=leg)
-
-
 def _shirt_paths(rows, settings, scale):
     armhole = shirt_armholes(rows)
     if armhole is None:
         return {}
     bottom = max(rows)
     # Find the terminal row that retains the full torso width.
-    sample = _span(rows, max(armhole, bottom - 4))
+    sample = row_span(rows, max(armhole, bottom - 4))
     hem = next((span for y in range(bottom, max(armhole, bottom - 7), -1)
-                if (span := _span(rows, y)) and sample
+                if (span := row_span(rows, y)) and sample
                 and span[1][0] - span[0][0] >= 0.9 * (sample[1][0] - sample[0][0])), None)
     paths = {
-        "chest_width": _offset_span(rows, "chest_width", settings, scale, armhole),
-        "body_waist_width": _offset_span(rows, "body_waist_width", settings, scale, bottom, direction=-1),
+        "chest_width": offset_span(rows, "chest_width", settings, scale, armhole),
+        "body_waist_width": offset_span(rows, "body_waist_width", settings, scale, bottom, direction=-1),
         "bottom_hem_width": hem,
     }
     paths = {name: path for name, path in paths.items() if path and path[0][1] >= armhole}
@@ -408,55 +370,6 @@ def _neck_notch(rows, armhole, hem):
     return None
 
 
-def _trouser_paths(rows, settings, scale):
-    split = trouser_split(rows)
-    if split is None:
-        return {}
-    top, bottom = min(rows), max(rows)
-    band_reference = _span(rows, top + max(2, round((bottom - top) * 0.025)))
-    if band_reference is None:
-        return {}
-    band_width = band_reference[1][0] - band_reference[0][0]
-    band = next((span for y in range(top, band_reference[0][1] + 1)
-                 if (span := _span(rows, y)) and span[1][0] - span[0][0] >= 0.90 * band_width), None)
-    if band is None:
-        return {}
-    first_leg = next((y for y in range(split, bottom) if _span(rows, y, leg=True)), None)
-    if first_leg is None:
-        return {}
-    stable_cuff = _span(rows, bottom - max(3, round((bottom - top) * 0.06)), leg=True)
-    if stable_cuff is None:
-        return {}
-    cuff_width = stable_cuff[1][0] - stable_cuff[0][0]
-    cuff = next((span for y in range(bottom, stable_cuff[0][1] - 1, -1)
-                 if (span := _span(rows, y, leg=True))
-                 and span[1][0] - span[0][0] >= 0.85 * cuff_width), stable_cuff)
-    inner_first = rows[first_leg][0][1]
-    crotch = ((inner_first + rows[first_leg][1][0]) / 2, split - 1)
-    # Trace each different silhouette edge. Internal seam placement needs review.
-    outer = [(runs[0][0], y) for y, runs in rows.items() if band[0][1] <= y <= cuff[0][1]]
-    inner = [(rows[y][0][1], y) for y in range(first_leg, cuff[1][1] + 1)
-             if len(rows.get(y, [])) == 2]
-    paths = {
-        "flat_waist_width": band,
-        "hip_width": _offset_span(rows, "hip_width", settings, scale, band[0][1]),
-        "upper_thigh_width": _offset_span(rows, "upper_thigh_width", settings, scale, split - 1, leg=True),
-        "knee_width": _offset_span(rows, "knee_width", settings, scale, split - 1, leg=True),
-        "leg_opening_width": cuff,
-        "inseam_length": (crotch, *_simplify(inner)),
-        "outseam_length": _simplify(outer),
-        "overall_length": (band[0], (band[0][0], bottom)),
-    }
-    return {name: path for name, path in paths.items() if path}
-
-
-def _simplify(points) -> Path:
-    simplified = cv2.approxPolyDP(np.asarray(points, dtype=np.int32), 1.0, False).reshape(-1, 2).tolist()
-    if len(simplified) == 2 and len(points) > 2:
-        simplified.insert(1, points[len(points) // 2])
-    return tuple(map(tuple, simplified))
-
-
 def path_issue(points: Path, pom: POM, mask: np.ndarray) -> str | None:
     if (pom.path and len(points) < 3) or (not pom.path and len(points) != 2):
         return "Trace the seam with at least three points." if pom.path else "Mark both endpoints."
@@ -467,7 +380,21 @@ def path_issue(points: Path, pom: POM, mask: np.ndarray) -> str | None:
     if any(length < 0.5 for length in lengths):
         return "Points must be distinct."
     margin = min(8, max(2, round(min(height, width) * 0.006)))
-    if pom.path and any(b[1] < a[1] - margin for a, b in zip(points, points[1:])):
+    sleeve_side = next((side for side in ("left", "right") if pom.endpoints[0] in
+                         {f"{side}_shoulder_join", f"{side}_outer_cuff"}
+                         and pom.endpoints[-1] in {f"{side}_outer_cuff", f"{side}_inner_cuff"}), None)
+    if sleeve_side:
+        columns = np.flatnonzero(mask.any(axis=0))
+        if not len(columns):
+            return "The garment outline is unavailable."
+        center = (columns[0] + columns[-1]) / 2
+        sign = -1 if sleeve_side == "left" else 1
+        span = int(columns[-1] - columns[0])
+        if any(sign * (x - center) < 0.06 * span for x, _ in (points[0], points[-1])):
+            return f"Use the cuff and shoulder on the image-{sleeve_side} side, away from the neckline."
+        if pom.endpoints[0].endswith("shoulder_join") and sign * (points[-1][0] - points[0][0]) < -0.04 * span:
+            return "The outer cuff must extend away from the shoulder."
+    if pom.path and sleeve_side is None and any(b[1] < a[1] - margin for a, b in zip(points, points[1:])):
         return "Trace the upright seam from top to bottom without reversing direction."
     allowed = cv2.dilate((mask != 0).astype(np.uint8), np.ones((2 * margin + 1,) * 2, np.uint8))
     sampled = points

@@ -3,8 +3,10 @@
 ## Measure an object
 
 1. Upload a photo in **Capture**. The outline, length, and width appear below the uploader. Keep the entire object in frame against a contrasting surface.
-2. For centimetres, download the app's PDF target from **Calibrate**. Print at **Actual size (100%)**, cut along the dotted border, and photograph it lying flat beside the object with a clear gap.
-3. The app automatically recognizes its target in an upload. Without a scale, a paper-like outline gets a labelled A4 estimate in centimetres alongside its measured pixel dimensions. Other uncalibrated outlines show pixels. If you change calibration or outline settings, use **Measure → Measure object** to rerun. **Review & export** provides the annotated image and measured values.
+2. In **Calibrate**, choose **Manual scale from known length**, **Known rectangle**, **ArUco marker**, or **Calibration grid**. Use a reference on the same plane as the garment and enter its independently measured dimensions.
+3. Use **Measure → Measure object** after changing calibration or outline settings. **Review & export** shows the annotated image and measurements. Uncalibrated outlines show pixels. A separate paper-like preview can show a labelled A4 estimate.
+4. In **Review & export**, check each sleeve using image-left and image-right. Opening width runs between the two cuff corners. A sleeve length marked **Review** shows a pixel guide. In **Correct or add garment measurements**, verify the visible shoulder seam and outer cuff, or mark the endpoints manually. Accepted measurements get centimetre values once the photo is calibrated.
+5. For trousers, the same review shows overall length, waistband width, leg opening, and hip, thigh, and knee guides. Under **Correct or add garment measurements**, trace a visible rise, inseam, or outseam to add it to the image and export.
 
 For a distance between two selected points, open **Measure → Two-point distance** and click both endpoints. The distance appears after the second click. It uses centimetres with an active calibration and pixels otherwise.
 
@@ -12,13 +14,10 @@ For **Manual scale from known length**, select the endpoints of the reference sp
 
 ## Daily inspection
 
-1. Create/select a product and size variant in Product Catalog.
-2. Create a specification draft, add dimensions and tolerances, then approve it in Product Standards. Approved revisions are immutable; make a new revision for changes.
-3. Capture an image in Measurement Studio. Webcam, video, and private-network snapshots are available under **Other capture sources**. Frigate is under **More tools**.
-4. Calibrate and measure the captured image. Review the outlined object before saving an inspection.
-5. For garments, select **Show garment measurements** on the Measure tab to review landmarks or place manual endpoints.
-6. In Quality Inspection select the approved standard, check measurement values/sources and save one inspection. The app stores original/annotated image evidence and generates a PDF.
-7. Use Inspection History for records and reports, or **More tools → Analytics** for stored-data summaries.
+1. Capture an image in Measurement Studio. Webcam, video, and private-network snapshots are available under **Other capture sources**. Frigate is under **More tools**.
+2. Calibrate and measure the captured image. Use **Review & export** to inspect the overlay and download the frame measurements.
+3. For shirts and trousers, use **Garment inspection** to select an approved chart, review the landmarks and save an inspection. Follow the [Garment workflow](GARMENT_WORKFLOW.md) for product and chart setup.
+4. Use **Inspection History** for records and reports, or **More tools → Analytics** for stored-data summaries.
 
 ## Reference and physical validation
 

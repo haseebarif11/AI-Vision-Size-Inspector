@@ -29,6 +29,7 @@ from tests.synthetic_images import (
     perspective_scene,
     rectangle_scene,
     rotated_rectangle_scene,
+    shirt_with_visible_joins,
 )
 
 
@@ -188,15 +189,116 @@ def test_shirt_landmarks_are_not_the_outer_bounding_box():
     assert chest.value_px < outer_w * 0.7
     assert "bounding-box" in chest.quality_note.lower() or "torso" in chest.quality_note.lower()
     assert by_name["body_length"].method == "AUTO"
-    assert by_name["shoulder_width"].method == "AUTO"
-    assert by_name["sleeve_length_left"].method == "AUTO"
-    assert by_name["sleeve_length_right"].method == "AUTO"
+    assert by_name["shoulder_width"].method == "UNAVAILABLE"
+    assert by_name["sleeve_length_left"].method == "REVIEW_REQUIRED"
+    assert by_name["sleeve_length_right"].method == "REVIEW_REQUIRED"
     assert by_name["sleeve_length_left"].value_px < outer_w
     assert by_name["neck"].method == "UNAVAILABLE"
     for item in garment:
         if item.method == "AUTO":
             assert item.value_cm is not None
             assert item.physical_valid
+
+
+def test_shirt_width_lines_use_neck_shoulders_upper_chest_and_lower_waist():
+    image = shirt_with_visible_joins()
+    segmented = segment(image, crisp_params())
+    assert segmented.accuracy_claim
+    scale = calibrate_two_point((10, 10), (110, 10), 10, image_size=(450, 400))
+    measurements = {item.name: item for item in estimate_garment(
+        segmented.mask, segmented.contour, scale, segmentation_reliable=True)}
+    shoulder = measurements["shoulder_width"]
+    chest = measurements["chest_width"]
+    waist = measurements["waist"]
+    neck = measurements["neck"]
+    for item in (neck, shoulder, chest, waist):
+        assert item.method == "AUTO"
+        assert item.value_cm == pytest.approx(item.value_px / 10)
+    assert all(72 <= point[1] <= 77 for point in neck.points)
+    for measured, expected in zip(shoulder.points, [(150, 82), (300, 82)]):
+        assert measured == pytest.approx(expected, abs=4)
+    assert all(150 <= point[1] < 175 for point in chest.points)
+    assert all(243 <= point[1] < 285 for point in waist.points)
+    assert chest.value_px > waist.value_px
+
+
+@pytest.mark.parametrize(("long_sleeves", "cuffs"), [
+    (False, ((87, 135), (363, 135))),
+    (True, ((66, 240), (384, 239))),
+])
+def test_angled_sleeves_measure_from_shoulder_to_outer_cuff(long_sleeves, cuffs):
+    image = shirt_with_visible_joins(long_sleeves=long_sleeves)
+    result = segment(image, crisp_params())
+    scale = calibrate_two_point((10, 10), (110, 10), 10, image_size=(450, 400))
+    measurements = {item.name: item for item in estimate_garment(
+        result.mask, result.contour, scale, segmentation_reliable=result.accuracy_claim)}
+    for side, shoulder, cuff in zip(("left", "right"), ((150, 82), (300, 82)), cuffs):
+        sleeve = measurements[f"sleeve_length_{side}"]
+        assert not sleeve.valid and sleeve.approximate and sleeve.method == "REVIEW_REQUIRED"
+        assert sleeve.points[0] == pytest.approx(shoulder, abs=4)
+        assert sleeve.points[1] == pytest.approx(cuff, abs=4)
+        assert sleeve.value_px == pytest.approx(math.dist(shoulder, cuff), abs=5)
+        assert sleeve.value_cm is None
+        opening = measurements[f"sleeve_opening_width_{side}"]
+        expected_opening = math.hypot(30, 18) if long_sleeves else math.hypot(24, 33)
+        assert opening.valid and opening.method == "AUTO"
+        assert opening.points[0] == sleeve.points[-1]
+        assert opening.value_px == pytest.approx(expected_opening, abs=3)
+        assert opening.value_cm == pytest.approx(opening.value_px / 10)
+        assert f"{side}_underarm_junction" in sleeve.landmarks
+
+
+@pytest.mark.parametrize("long_sleeves", [False, True])
+def test_sleeve_cuffs_detected_without_distinct_shoulder_bends(long_sleeves):
+    image = shirt_with_visible_joins(long_sleeves=long_sleeves, smooth_shoulders=True)
+    result = segment(image, crisp_params())
+    measurements = {item.name: item for item in estimate_garment(
+        result.mask, result.contour, None, segmentation_reliable=result.accuracy_claim)}
+    cuffs = ((66, 240), (384, 239)) if long_sleeves else ((87, 135), (363, 135))
+    for side, cuff in zip(("left", "right"), cuffs):
+        sleeve = measurements[f"sleeve_length_{side}"]
+        assert not sleeve.valid and sleeve.approximate and sleeve.method == "REVIEW_REQUIRED"
+        assert sleeve.points[1] == pytest.approx(cuff, abs=4)
+        assert "Verify the actual shoulder seam" in sleeve.quality_note
+    assert not measurements["shoulder_width"].valid
+
+
+@pytest.mark.parametrize("smooth_shoulders", [False, True])
+def test_unresolved_right_cuff_does_not_hide_visible_left_sleeve(smooth_shoulders):
+    image = shirt_with_visible_joins(long_sleeves=True, missing_right_cuff=True,
+                                    smooth_shoulders=smooth_shoulders)
+    result = segment(image, crisp_params())
+    measurements = {item.name: item for item in estimate_garment(
+        result.mask, result.contour, None, segmentation_reliable=result.accuracy_claim)}
+    assert measurements["sleeve_length_left"].method == "REVIEW_REQUIRED"
+    assert measurements["sleeve_length_left"].value_cm is None
+    assert measurements["sleeve_length_right"].points is None
+    assert measurements["sleeve_opening_width_left"].valid
+    assert measurements["sleeve_opening_width_right"].points is None
+
+
+@pytest.mark.parametrize("angle", [-18, 13, 19])
+def test_rotated_sleeve_openings_stay_on_their_image_sides(angle):
+    image = shirt_with_visible_joins(smooth_shoulders=True, asymmetric_sleeves=True)
+    rotation = cv2.getRotationMatrix2D((225, 200), angle, 1)
+    image = cv2.warpAffine(image, rotation, (450, 400), borderValue=(245, 245, 245))
+    result = segment(image, crisp_params())
+    measurements = {item.name: item for item in estimate_garment(
+        result.mask, result.contour, None, segmentation_reliable=result.accuracy_claim)}
+    for side, outer, inner in (
+        ("left", (87, 135), (111, 168)),
+        ("right", (370, 156), (338, 179)),
+    ):
+        opening = measurements[f"sleeve_opening_width_{side}"]
+        assert opening.valid
+        assert opening.points[0] == pytest.approx(rotation @ (*outer, 1), abs=5)
+        assert opening.points[1] == pytest.approx(rotation @ (*inner, 1), abs=5)
+        assert opening.value_px == pytest.approx(math.dist(outer, inner), abs=5)
+        assert opening.value_cm is None
+        sleeve = measurements[f"sleeve_length_{side}"]
+        assert sleeve.value_cm is None and not sleeve.valid
+        if sleeve.points:
+            assert sleeve.points[-1] == opening.points[0]
 
 
 def test_plain_rectangle_is_not_reported_as_a_shirt():

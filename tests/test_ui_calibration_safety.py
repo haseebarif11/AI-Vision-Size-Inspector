@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 import pytest
@@ -15,7 +17,7 @@ from core.calibration import aruco_available, calibrate_two_point
 from core.calibration_provenance import frame_identity
 from core.calibration_target import TARGET_DICTIONARY, TARGET_ID, TARGET_SOURCE
 from core.measurement_models import Measurement
-from tests.synthetic_images import separate_reference_scene
+from tests.synthetic_images import separate_reference_scene, shirt_with_visible_joins
 
 
 @pytest.mark.parametrize("value", [None, "", 0, -1, float("nan"), float("inf"), "bad"])
@@ -102,6 +104,62 @@ def test_valid_manual_calibration_requires_confirmation_then_accepts(tmp_path, m
     engine.dispose()
 
 
+def test_review_shows_shirt_pixels_before_calibration_and_both_units_after(tmp_path, monkeypatch):
+    engine = build_engine(f"sqlite:///{(tmp_path / 'review-units.db').as_posix()}")
+    init_db(engine)
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(engine))
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.session_state["captured_bgr"] = shirt_with_visible_joins(smooth_shoulders=True)
+    app.session_state["source_name"] = "calibrated-shirt.png"
+    app.session_state["camera_id"] = "sample"
+    app.session_state["capture_source_type"] = "synthetic"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["calibration_method"] = "Manual scale from known length"
+    app.run(timeout=60)
+    next(widget for widget in app.button if widget.label == "Measure object").click().run(timeout=60)
+    assert not app.exception
+
+    def garment_rows():
+        return next(table.value.set_index("Measurement") for table in app.dataframe
+                    if "Measurement" in table.value and "Chest width" in table.value["Measurement"].values)
+
+    pixels = garment_rows().loc["Chest width", "Pixels"]
+    assert pixels.endswith(" px")
+    assert garment_rows().loc["Chest width", "Centimetres"] == "UNCALIBRATED"
+    assert any("no valid scale" in item.value for item in app.info)
+
+    app.session_state["two_point_points"] = [(10.0, 20.0), (110.0, 20.0)]
+    app.run(timeout=60)
+    next(widget for widget in app.number_input if widget.label == "Known length (cm)").set_value(10.0)
+    next(widget for widget in app.checkbox if "I measured this reference distance" in widget.label).check()
+    next(widget for widget in app.checkbox if widget.label == "Reference is a separate object").uncheck()
+    app.run(timeout=60)
+    next(widget for widget in app.button if widget.label == "Validate two-point calibration").click().run(timeout=60)
+    assert not app.exception
+    rows = garment_rows()
+    assert rows.loc["Chest width", "Pixels"] == pixels
+    assert rows.loc["Chest width", "Centimetres"] == f"{float(pixels.removesuffix(' px')) / 10:.2f} cm"
+    for side in ("left", "right"):
+        sleeve = rows.loc[f"Sleeve length ({side})"]
+        assert sleeve["Method"] == "REVIEW_REQUIRED" and sleeve["Accepted"] == "No"
+        assert sleeve["Pixels"].endswith(" px") and sleeve["Centimetres"] == "—"
+        opening = rows.loc[f"Sleeve opening width ({side})"]
+        assert opening["Method"] == "AUTO"
+        assert opening["Pixels"].endswith(" px") and opening["Centimetres"].endswith(" cm")
+    next(widget for widget in app.checkbox if widget.label == "Correct or add garment measurements").check().run(timeout=60)
+    app.session_state["garment_sleeve_length_left_points"] = [(150.0, 99.0), (86.0, 137.0)]
+    app.run(timeout=60)
+    next(widget for widget in app.button if widget.label == "Save manual measurement").click().run(timeout=60)
+    assert not app.exception
+    left = garment_rows().loc["Sleeve length (left)"]
+    assert left["Method"] == "MANUAL"
+    assert left["Centimetres"] == "7.44 cm"
+    opening = garment_rows().loc["Sleeve opening width (left)"]
+    assert opening["Method"] == "REVIEW_REQUIRED" and opening["Centimetres"] == "—"
+    engine.dispose()
+
+
 def test_studio_recalibrates_same_photo_from_three_to_twenty_centimetres(tmp_path, monkeypatch):
     engine = build_engine(f"sqlite:///{(tmp_path / 'reference-scale.db').as_posix()}")
     init_db(engine)
@@ -148,7 +206,7 @@ def test_studio_recalibrates_same_photo_from_three_to_twenty_centimetres(tmp_pat
 
 @pytest.mark.skipif(not aruco_available(), reason="This OpenCV build has no ArUco detector")
 @pytest.mark.parametrize("app_target", [True, False])
-def test_studio_calibrates_without_clicks_and_measures_object_beside_marker(tmp_path, monkeypatch, app_target):
+def test_studio_requires_operator_to_calibrate_marker(tmp_path, monkeypatch, app_target):
     engine = build_engine(f"sqlite:///{(tmp_path / 'studio-marker.db').as_posix()}")
     init_db(engine)
     factory = database_engine.sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -171,29 +229,35 @@ def test_studio_calibrates_without_clicks_and_measures_object_beside_marker(tmp_
     app.session_state["camera_id"] = "upload:marker-test.png"
     app.session_state["capture_source_type"] = "image_upload"
     app.session_state["capture_timestamp"] = 1.0
+    identity = frame_identity("marker-test.png", "upload:marker-test.png", 1.0, 640, 350)
+    old_profile = calibrate_two_point((10, 10), (110, 10), 10, image_size=(640, 350))
+    old_source = TARGET_SOURCE if app_target else "station"
+    app.session_state["calibration"] = replace(old_profile, source=old_source)
+    app.session_state["calibration_method"] = "Printed target (automatic)" if app_target else "Saved station"
+    app.session_state["manual_calibration_frame"] = identity
+    if not app_target:
+        app.session_state["station_calibration_profile_id"] = 1
     app.run(timeout=60)
     method = app.radio(key="calibration_method")
-    assert method.value == "Printed target (automatic)"
-    assert method.options == ["Printed target (automatic)", "ArUco marker", "Calibration grid",
-                              "Manual scale from known length", "Known rectangle", "Saved station"]
-    assert not any(widget.label == "Detect printed target" for widget in app.button)
-    assert not app.number_input
+    assert method.options == ["ArUco marker", "Calibration grid", "Manual scale from known length", "Known rectangle"]
+    assert method.value == "Manual scale from known length"
+    assert app.session_state["calibration"] is None
+    assert app.session_state["station_calibration_profile_id"] is None
+    next(widget for widget in app.button if widget.label == "Measure object").click().run(timeout=60)
+    assert app.session_state["calibration"] is None
+    assert not app.session_state["inspection"].calibrated
+    assert not any(widget.label == "Restore printed-target calibration" for widget in app.button)
+    assert not app.exception
     if app_target:
-        assert app.session_state["calibration"].source == TARGET_SOURCE
-    else:
-        assert any("Photo-only measurements are still available" in item.value for item in app.tabs[1].caption)
-        assert not app.tabs[1].warning
-        next(widget for widget in app.button if widget.label == "Measure object").click().run(timeout=60)
-        assert app.session_state["calibration"] is None
-        app.radio(key="calibration_method").set_value("ArUco marker").run(timeout=60)
-        assert next(widget for widget in app.button if widget.label == "Detect marker and calibrate").disabled
-        app.number_input(key="manual_aruco_size_cm").set_value(5.95).run(timeout=60)
-        next(widget for widget in app.button if widget.label == "Detect marker and calibrate").click().run(timeout=60)
+        engine.dispose()
+        return
+    app.radio(key="calibration_method").set_value("ArUco marker").run(timeout=60)
+    assert next(widget for widget in app.button if widget.label == "Detect marker and calibrate").disabled
+    app.number_input(key="manual_aruco_size_cm").set_value(5.95).run(timeout=60)
+    next(widget for widget in app.button if widget.label == "Detect marker and calibrate").click().run(timeout=60)
     next(widget for widget in app.button if widget.label == "Measure object").click().run(timeout=60)
     assert not app.exception
     assert app.session_state["calibration"].valid
-    if app_target:
-        assert app.session_state["calibration"].source == TARGET_SOURCE
     result = app.session_state["inspection"]
     assert result.segmentation.object_count == 1
     assert result.geometry.rotated_length_cm == pytest.approx(10.0, abs=0.1)
@@ -203,9 +267,6 @@ def test_studio_calibrates_without_clicks_and_measures_object_beside_marker(tmp_
     assert app.session_state["inspection"] is None
     next(widget for widget in app.button if widget.label == "Measure object").click().run(timeout=60)
     assert all(metric.value.endswith("px") for metric in app.metric)
-    if app_target:
-        next(widget for widget in app.button if widget.label == "Restore printed-target calibration").click().run(timeout=60)
-        assert app.session_state["calibration"].source == TARGET_SOURCE
     engine.dispose()
 
 
@@ -238,7 +299,7 @@ def test_two_point_distance_appears_after_second_click(tmp_path, monkeypatch, ca
     assert not app.exception
     assert app.session_state["inspection"] is None
     assert [(metric.label, metric.value) for metric in app.metric] == [("Distance", expected)]
-    assert not any("Known length" in widget.label for widget in app.number_input)
+    assert not any("Known length" in widget.label for widget in app.tabs[2].number_input)
     click.clear()
     app.button(key="distance_clear").click().run(timeout=60)
     assert not app.metric

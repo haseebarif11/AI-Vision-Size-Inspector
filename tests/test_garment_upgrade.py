@@ -64,6 +64,21 @@ def test_shirt_chest_uses_approved_offset_and_internal_landmarks_abstain():
     assert propose_landmarks(result, "SHIRT", "Front", protocol, None)[0] == {}
 
 
+def test_angled_sleeve_guides_are_visible_without_becoming_approved_measurements():
+    from core.garment_inspection import proposal_review_issue
+    from tests.synthetic_images import shirt_with_visible_joins
+
+    result = outline("SHIRT", shirt_with_visible_joins(long_sleeves=True))
+    protocol = {"sleeve_length_left": {}, "sleeve_length_right": {}}
+    proposals, warnings = propose_landmarks(result, "SHIRT", "Front", protocol, 10)
+    assert not warnings
+    assert set(proposals) == set(protocol)
+    for name, proposal in proposals.items():
+        assert 230 < proposal.points[-1][1] < 250
+        assert proposal.evidence == "CONTOUR"
+        assert proposal_review_issue(name, PROTOCOLS["SHIRT"][name], proposal)
+
+
 def test_trouser_seams_are_distinct_paths_and_rise_is_manual():
     result = outline("TROUSER")
     names = {"inseam_length", "outseam_length", "front_rise", "back_rise", "hip_width"}
@@ -288,6 +303,77 @@ def test_review_snapshot_and_pdf_agree_after_reopen(chart_db, tmp_path, monkeypa
         assert any("TEST v01" in value for value in rendered)
 
 
+def test_trouser_frame_review_draws_dimensions_and_traced_seams(chart_db, monkeypatch):
+    import math
+
+    from streamlit.testing.v1 import AppTest
+
+    import core.annotation as annotation
+    import database.engine as database_engine
+
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", chart_db)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(chart_db))
+    labels = []
+    original_put_label = annotation._put_label
+
+    def capture_label(canvas, label, *args):
+        labels.append(label)
+        return original_put_label(canvas, label, *args)
+
+    monkeypatch.setattr(annotation, "_put_label", capture_label)
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.session_state["captured_bgr"] = scene("TROUSER")
+    app.session_state["source_name"] = "trousers.png"
+    app.session_state["camera_id"] = "sample"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["capture_source_type"] = "synthetic"
+    app.run(timeout=60)
+    next(widget for widget in app.button if widget.label == "Measure object").click().run(timeout=60)
+    assert not app.exception
+
+    def trouser_rows():
+        return next(table.value.set_index("Measurement") for table in app.tabs[3].dataframe
+                    if "Measurement" in table.value)
+
+    rows = trouser_rows()
+    for label in ("Overall length", "Waistband width", "Hip guide width", "Thigh guide width",
+                  "Knee guide width", "Leg opening width"):
+        assert rows.loc[label, "Method"] == "AUTO"
+        assert rows.loc[label, "Centimetres"] == "UNCALIBRATED"
+        assert any(item.startswith(f"~{label} ") and item.endswith(" px") for item in labels)
+    assert rows.loc["Inseam length", "Method"] == "UNAVAILABLE"
+
+    app.session_state["two_point_points"] = [(20.0, 20.0), (120.0, 20.0)]
+    app.run(timeout=60)
+    app.number_input(key="manual_two_point_length_cm").set_value(10.0)
+    app.checkbox(key="manual_two_point_length_confirmed").check()
+    app.checkbox(key="manual_two_point_exclude_reference").uncheck()
+    app.run(timeout=60)
+    labels.clear()
+    next(widget for widget in app.button if widget.label == "Validate two-point calibration").click().run(timeout=60)
+    assert not app.exception
+    rows = trouser_rows()
+    for label in ("Overall length", "Waistband width"):
+        pixels = float(rows.loc[label, "Pixels"].removesuffix(" px"))
+        assert rows.loc[label, "Centimetres"] == f"{pixels / 10:.2f} cm"
+        assert f"~{label} {pixels / 10:.2f} cm ({pixels:.1f} px)" in labels
+
+    next(widget for widget in app.checkbox if widget.label == "Correct or add garment measurements").check().run(timeout=60)
+    app.selectbox(key="review_garment_manual_name").set_value("inseam_length").run(timeout=60)
+    app.number_input(key="review_points_count_inseam_length").set_value(3).run(timeout=60)
+    points = [(227.0, 137.0), (206.0, 229.0), (208.0, 310.0)]
+    app.session_state["garment_inseam_length_points"] = points
+    app.run(timeout=60)
+    assert next(widget for widget in app.button if widget.label == "Save manual measurement").disabled
+    app.checkbox(key="review_confirmed_inseam_length").check().run(timeout=60)
+    labels.clear()
+    next(widget for widget in app.button if widget.label == "Save manual measurement").click().run(timeout=60)
+    assert not app.exception
+    length = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+    assert trouser_rows().loc["Inseam length", "Centimetres"] == f"{length / 10:.2f} cm"
+    assert f"Inseam length {length / 10:.2f} cm ({length:.1f} px)" in labels
+
+
 def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
     from streamlit.testing.v1 import AppTest
     import database.engine as database_engine
@@ -304,8 +390,13 @@ def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
     monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(garment_ui, "configured_models", lambda: ModelBundle(classifier=IncorrectCategory(), status="PARTIAL"))
+    payload = chart_payload()
+    for entry in payload["entries"]:
+        entry["dimensions"].append(
+            {"dimension": "sleeve_length_left", "target_cm": 8, "lower_tolerance_cm": 1,
+             "upper_tolerance_cm": 1, "unit": "cm", "required": False, "basis": "direct"})
     with get_db_session(chart_db) as session:
-        approve_chart(session, chart_payload(), approver="Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+        approve_chart(session, payload, approver="Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
     app = AppTest.from_file("app.py").run(timeout=60)
     app.session_state["captured_bgr"] = scene("SHIRT")
     app.session_state["source_name"] = "shirt.png"
@@ -322,6 +413,12 @@ def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
     next(widget for widget in app.text_input if widget.label == "Category correction reason").set_value("Visible sleeves").run(timeout=60)
     next(w for w in app.checkbox if "fully visible garment" in w.label).check().run(timeout=60)
     assert not app.exception
+    app.selectbox(key="garment_mark_focus").set_value("sleeve_length_left").run(timeout=60)
+    assert app.button(key="garment_mark_verify_apply_sleeve_length_left").disabled
+    app.checkbox(key="garment_mark_verify_sleeve_length_left").check().run(timeout=60)
+    app.button(key="garment_mark_verify_apply_sleeve_length_left").click().run(timeout=60)
+    review = app.session_state["garment_review"]["reviews"]["sleeve_length_left"]
+    assert review.method == "MANUAL" and len(review.points) == 2
     app.selectbox(key="garment_mark_focus").set_value("bottom_hem_width").run(timeout=60)
     app.checkbox(key="garment_mark_manual_bottom_hem_width").check().run(timeout=60)
     assert not app.exception
@@ -490,6 +587,90 @@ def test_named_model_anchors_use_chart_offsets_and_missing_points_abstain():
     assert all(p[1] == 152 for p in proposals["chest_width"].points)
     assert len(anchors) == 3 and crop == (100, 70, 250, 210) and not warning
     assert not assemble_model_proposals(result, "SHIRT", protocol, None, Landmarks())[0]
+
+
+def test_sleeve_model_rejects_neck_as_shoulder_and_keeps_cuff_confidence():
+    result = outline("SHIRT")
+    protocol = {"sleeve_length_left": {}, "sleeve_opening_width_left": {}, "sleeve_seam_length_left": {}}
+
+    class Landmarks:
+        version = "sleeve-fixture"
+
+        def predict_points(self, *_):
+            return {"left_shoulder_join": NamedLandmark((223, 88), 0.98),
+                    "left_outer_cuff": NamedLandmark((111, 99), 0.96),
+                    "left_inner_cuff": NamedLandmark((121, 124), 0.92)}, None
+
+    proposals, _, _, warning = assemble_model_proposals(result, "SHIRT", protocol, 10, Landmarks())
+    assert not warning
+    assert set(proposals) == {"sleeve_opening_width_left"}
+    assert proposals["sleeve_opening_width_left"].confidence == (0.96, 0.92)
+
+
+def test_approved_sleeves_require_evidence_and_persist_cuff_coordinates(chart_db, tmp_path, monkeypatch):
+    from tests.synthetic_images import shirt_with_visible_joins
+
+    monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
+    original = shirt_with_visible_joins()
+    result = outline("SHIRT", original)
+    length, opening, seam = "sleeve_length_left", "sleeve_opening_width_left", "sleeve_seam_length_left"
+    data = chart_payload()
+    for entry in data["entries"]:
+        entry["dimensions"] = [
+            {"dimension": name, "target_cm": target, "lower_tolerance_cm": 1, "upper_tolerance_cm": 1,
+             "required": name != seam, "unit": "cm", "basis": "direct"}
+            for name, target in ((length, 8.2), (opening, 4.1), (seam, 8.3))]
+    profile = calibrate_two_point((20, 30), (120, 30), 10, image_size=(450, 400), camera_id="sample")
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, data, approver="QA", credential="test-only", manufacturer_review="QA-01")
+        entries = eligible_entries(chart)
+        scale = check_scale(session, profile, frame_size=(450, 400), camera_id="sample", source_type="image_upload",
+                            same_frame=True, reference_confirmed=True)
+        proposals, _ = propose_landmarks(result, "SHIRT", "Front", chart.protocol, scale.pixels_per_cm)
+        proposed = proposals[opening].points
+        manual_cuff = (proposed[0], (110.0, 167.0))
+        seam_points = ((150.0, 82.0), (120.0, 110.0), proposed[0])
+        reviews = {length: Review("AUTO"), seam: Review("MANUAL", seam_points)}
+        decision, match, evidence = evaluate_garment(chart, entries[0], result, "Front", scale, proposals, reviews,
+                                                        flat_confirmed=True, entries=entries)
+        assert decision.overall_status == "INCOMPLETE" and match.status == "INSUFFICIENT DATA"
+        assert evidence[length]["status"] == "WITHHELD"
+        assert evidence[opening]["actual_cm"] is None
+        assert evidence[seam]["status"] == "WITHHELD"
+
+        reviews.update({length: Review("MANUAL", proposals[length].points),
+                        opening: Review("MANUAL", manual_cuff),
+                        seam: Review("MANUAL", seam_points, seam_confirmed=True)})
+        record = save_garment(
+            session, chart=chart, declared=entries[0], original=original, outline=result,
+            view="Front", scale=scale, proposals=proposals, reviews=reviews, flat_confirmed=True,
+            operator="QA", batch="REGRESSION", source="synthetic.png", camera_id="sample",
+            source_type="image_upload", captured_at=None, request_id=uuid4())
+        record_id = record.id
+    init_db(chart_db)
+    with get_db_session(chart_db) as session:
+        restored = InspectionRepository(session).get(record_id)
+        evidence = restored.garment_evidence.snapshot["measurements"]
+        assert restored.overall_status == "PASS"
+        assert evidence[opening]["accepted_evidence"] == "MANUAL_POINTS"
+        assert evidence[opening]["proposed_landmarks"][-1]["x"] == proposed[-1][0]
+        assert evidence[opening]["landmarks"][-1]["x"] == 110
+        assert evidence[opening]["actual_px"] == pytest.approx(measure_path(manual_cuff, 1))
+        assert evidence[seam]["accepted_evidence"] == "MANUAL_VISIBLE_SEAM"
+        assert evidence[seam]["actual_cm"] == pytest.approx(measure_path(seam_points, 10))
+        rendered = []
+        original_paragraph = reporting.Paragraph
+
+        def capture_paragraph(value, *args, **kwargs):
+            rendered.append(str(value))
+            return original_paragraph(value, *args, **kwargs)
+
+        monkeypatch.setattr(reporting, "Paragraph", capture_paragraph)
+        path = reporting.generate_inspection_pdf(restored, tmp_path / "sleeves.pdf")
+        assert path.read_bytes().startswith(b"%PDF")
+        assert any(opening in line for line in rendered)
+        assert any(f"{evidence[opening]['actual_cm']:.2f} cm" in line for line in rendered)
 
 
 def test_trouser_seam_guides_cannot_be_accepted_as_measurements(chart_db):
