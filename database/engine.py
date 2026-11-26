@@ -117,6 +117,7 @@ def init_db(engine: Engine | None = None) -> None:
     migrations = {
         "product_variants": {"reference_image_path": "VARCHAR(256)"},
         "inspections": {
+            "inspection_session_id": "INTEGER REFERENCES inspection_sessions(id) ON DELETE SET NULL",
             "source_type": "VARCHAR(32) NOT NULL DEFAULT 'unknown'",
             "captured_at": "DATETIME",
             "processing_seconds": "FLOAT",

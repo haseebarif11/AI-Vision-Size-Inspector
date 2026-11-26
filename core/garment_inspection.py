@@ -285,7 +285,8 @@ def garment_overlay(outline: Outline, chart_category, decision, evidence, scale,
 
 def save_garment(session, *, chart, declared, original, outline, view, scale, proposals, reviews,
                  flat_confirmed, operator, batch, source, camera_id, source_type, captured_at,
-                 request_id: UUID, corrections=(), category_method="MANUAL", warnings=(), model_review=None):
+                 request_id: UUID, corrections=(), category_method="MANUAL", warnings=(), model_review=None,
+                 inspection_session_id=None):
     if not operator.strip():
         raise ValueError("Enter the inspection operator.")
     number = f"GAR-{request_id.hex.upper()}"
@@ -347,6 +348,7 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
         record = repo.create(
             product_variant_id=declared.specification.product_variant_id, specification_id=declared.specification_id,
             overall_status=decision.overall_status, operator_name=operator, inspection_number=number,
+            inspection_session_id=inspection_session_id,
             calibration_id=calibration_record.id if calibration_record else None, station_id=scale.station_id,
             station_calibration_profile_id=scale.station_profile_id, camera_id=camera_id,
             batch_number=batch, compliance_score=decision.compliance_score,

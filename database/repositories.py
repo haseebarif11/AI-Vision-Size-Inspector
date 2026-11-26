@@ -727,6 +727,7 @@ class InspectionRepository:
         source_type: str = "unknown",
         captured_at: datetime | None = None,
         processing_seconds: float | None = None,
+        inspection_session_id: int | None = None,
     ) -> Inspection:
         """Transactionally record an entire inspection and its measurements."""
         num = inspection_number or self.generate_inspection_number()
@@ -757,6 +758,7 @@ class InspectionRepository:
 
         inspection = Inspection(
             inspection_number=num,
+            inspection_session_id=inspection_session_id,
             product_variant_id=product_variant_id,
             specification_id=specification_id,
             camera_id=camera_id,

@@ -7,12 +7,15 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import os
+import csv
+from io import StringIO
 from uuid import uuid4
 
 import streamlit as st
 from reportlab.platypus.doctemplate import LayoutError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 
 from core.errors import VisionError
 from core.garment_charts import EXAMPLE_LABEL, approve_chart, catalog_variants, eligible_entries, load_chart
@@ -21,9 +24,9 @@ from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, e
 from core.garment_models import configured_models
 from core.garment_protocol import PROTOCOLS
 from core.garment_vision import assemble_model_proposals, detect_outline, propose_landmarks
-from core.reporting import generate_inspection_pdf
+from core.reporting import generate_inspection_pdf, generate_session_pdf
 from database.engine import get_db_session
-from database.models import GarmentChart, GarmentInspectionEvidence, Inspection, InspectionMeasurement
+from database.models import GarmentChart, GarmentInspectionEvidence, Inspection, InspectionMeasurement, InspectionSession
 from database.repositories import RepositoryError
 from ui.components import collect_points, show_bgr
 
@@ -88,17 +91,24 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     st.subheader("Garment inspection")
     with st.expander("Import and approve size charts"):
         render_garment_charts()
+    _render_session_controls()
     if image is None:
-        st.info("Add a garment image in Capture, then set its physical calibration in Calibrate.")
+        st.info("Choose or resume a session, then add one garment image in Capture and calibrate it.")
         return
     state = st.session_state
+    active_session_id = state.get("garment_session_id")
+    active_session = get_session_record(active_session_id)
+    if active_session is None or active_session.status != "ACTIVE":
+        st.info("Start or resume an inspection session before measuring this garment.")
+        return
+    state.garment_active_chart_id = active_session.active_chart_id
     source, camera_id = identity[:2]
     source_type = state.get("capture_source_type") or "unknown"
     profile = state.get("calibration")
     frame_key = hashlib.sha256(repr((identity, profile)).encode()).hexdigest()
     station_id = state.get("station_id")
     station_profile_id = state.get("station_calibration_profile_id")
-    if st.button("Analyze garment", key="garment_analyze", type="primary"):
+    if st.button("Measure and Evaluate", key="garment_analyze", type="primary"):
         state.garment_analyzed_frame = frame_key
         state.garment_outline_cache = None
     if state.get("garment_analyzed_frame") != frame_key:
@@ -177,12 +187,14 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
             st.info("Approve an effective chart for an active product and SKUs in this category.")
             return
         products = {chart.product_id: chart.product for chart in charts if chart.id in eligible}
-        product_id = st.selectbox("Garment product", list(products), key="garment_product",
-                                  format_func=lambda item: f"{products[item].product_name} · {products[item].item_code}")
-        options = {chart.id: chart for chart in charts if chart.product_id == product_id and chart.id in eligible}
-        chart_id = st.selectbox("Approved size chart", list(options), key="garment_chart",
-                                format_func=lambda item: _chart_label(options[item]))
-        chart = options[chart_id]
+        session_record = session.get(InspectionSession, active_session_id)
+        chart = session.get(GarmentChart, session_record.active_chart_id)
+        if chart.category != selected or chart.id not in eligible:
+            st.info("The active standard is for another garment type. Use Change Standard explicitly before continuing.")
+            return
+        options = {chart.id: chart}
+        chart_id = chart.id
+        st.caption(f"ACTIVE STANDARD: {_chart_label(chart)}")
         available = {entry.id: entry for entry in eligible[chart_id]}
         declared_id = st.selectbox("Declared size / SKU", list(available), key="garment_declared",
                                    format_func=lambda item: f"{available[item].size} · {available[item].sku}")
@@ -209,17 +221,173 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
         model_review = ModelReviewEvidence(selected, correction_reason, work["named"], work["crop"],
                                            getattr(models.landmarks, "version", None), models.revision)
         _review_and_save(session, image, identity, source_type, chart, declared, list(available.values()),
-                         outlined, view, scale, work, category_method, model_review)
+                         outlined, view, scale, work, category_method, model_review,
+                         session_record.id if session_record else None,
+                         session_record.batch_number if session_record else None,
+                         session_record.operator_name if session_record else None)
 
 
 def _chart_label(chart):
     meta = chart.metadata_snapshot
-    return (f"{chart.code} v{chart.version} · {meta['brand']} · {meta['style']} · "
+    sizes = ", ".join(entry.size for entry in chart.entries)
+    return (f"{chart.product.product_name} · {chart.category} · {chart.code} v{chart.version} · Sizes {sizes} · "
+            f"{meta['brand']} · {meta['style']} · "
             f"{meta['fit_system']} / {meta['fit_type']} · {meta['customer']}")
 
 
+def get_session_record(session_id):
+    if session_id is None:
+        return None
+    with get_db_session() as db:
+        return db.get(InspectionSession, session_id)
+
+
+def _render_session_controls():
+    state = st.session_state
+    with get_db_session() as db:
+        current_id = state.get("garment_session_id")
+        current = db.get(InspectionSession, current_id) if current_id else None
+        if current:
+            chart = db.get(GarmentChart, current.active_chart_id)
+            st.markdown(f"**ACTIVE STANDARD:** {_chart_label(chart)}")
+            st.caption(f"Session {current.session_key} · {current.name or 'Unnamed'} · {current.batch_number or 'No batch'} · {current.status}")
+            status_counts = dict(db.execute(select(Inspection.overall_status, func.count(Inspection.id))
+                                            .where(Inspection.inspection_session_id == current.id)
+                                            .group_by(Inspection.overall_status)).all())
+            total = sum(status_counts.values())
+            st.caption(f"{total} garments saved · PASS {status_counts.get('PASS', 0)} · FAIL {status_counts.get('FAIL', 0)} · INCOMPLETE {status_counts.get('INCOMPLETE', 0)}")
+            export_signature = (current.id, current.updated_at.isoformat(), total)
+            if st.button("Prepare Session PDF and CSV", disabled=not total):
+                all_records = list(db.scalars(select(Inspection).options(
+                    selectinload(Inspection.garment_evidence), selectinload(Inspection.measurements)
+                ).where(Inspection.inspection_session_id == current.id)
+                    .order_by(Inspection.inspection_datetime)))
+                history_buffer = StringIO()
+                writer = csv.writer(history_buffer)
+                writer.writerow(["Inspection ID", "Timestamp", "Status", "Standard", "Version", "Dimension",
+                                 "Measured (cm)", "Allowed minimum (cm)", "Allowed maximum (cm)", "Reason", "Image"])
+                for row in all_records:
+                    snapshot = row.garment_evidence.snapshot["chart"] if row.garment_evidence else {}
+                    common = [row.inspection_number, row.inspection_datetime.isoformat(), row.overall_status,
+                              snapshot.get("code", ""), snapshot.get("version", "")]
+                    if row.measurements:
+                        for item in row.measurements:
+                            writer.writerow([*common, item.dimension_name, item.actual_cm, item.lower_limit_cm,
+                                             item.upper_limit_cm, item.quality_notes or "", row.original_image_path or ""])
+                    else:
+                        writer.writerow([*common, "", "", "", "", "", row.original_image_path or ""])
+                state.garment_session_exports = (export_signature, history_buffer.getvalue(),
+                                                 generate_session_pdf(current, all_records))
+            exports = state.get("garment_session_exports")
+            if exports and exports[0] == export_signature:
+                st.download_button("Download Session CSV", exports[1], f"{current.session_key}.csv", "text/csv")
+                st.download_button("Download Session PDF", exports[2], f"{current.session_key}.pdf", "application/pdf")
+            if current.status == "ACTIVE" and st.button("Change Standard", key="garment_change_standard"):
+                state.garment_change_standard = not state.get("garment_change_standard", False)
+            if state.get("garment_change_standard"):
+                charts = list(db.scalars(select(GarmentChart).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
+                charts = [item for item in charts if eligible_entries(item)]
+                mapping = {item.id: item for item in charts}
+                selected = st.selectbox("Standard for subsequent garments", list(mapping),
+                                        format_func=lambda key: _chart_label(mapping[key]), key="garment_new_standard")
+                if st.button("Apply Standard"):
+                    from core.inspection_sessions import change_standard
+                    change_standard(db, current, mapping[selected])
+                    state.garment_active_chart_id = mapping[selected].id
+                    state.garment_change_standard = False
+                    state.garment_review = None
+                    st.rerun()
+            if st.button("View Inspection History", key="garment_session_history"):
+                state.garment_show_history = not state.get("garment_show_history", False)
+            if state.get("garment_show_history"):
+                page_size = 50
+                page_count = max(1, (total + page_size - 1) // page_size)
+                page = min(state.get("garment_history_page", 0), page_count - 1)
+                state.garment_history_page = page
+                pager = st.columns(3)
+                pager[0].button("Previous", key="garment_history_previous", disabled=page == 0,
+                                on_click=lambda: setattr(state, "garment_history_page", max(0, state.get("garment_history_page", 0) - 1)))
+                pager[1].caption(f"Page {page + 1} of {page_count}")
+                pager[2].button("Next", key="garment_history_next", disabled=page + 1 >= page_count,
+                                on_click=lambda: setattr(state, "garment_history_page", state.get("garment_history_page", 0) + 1))
+                records = list(db.scalars(select(Inspection).options(
+                    selectinload(Inspection.garment_evidence), selectinload(Inspection.measurements)
+                ).where(Inspection.inspection_session_id == current.id)
+                    .order_by(Inspection.inspection_datetime).offset(page * page_size).limit(page_size)))
+                st.dataframe([{"Inspection ID": row.inspection_number, "Status": row.overall_status,
+                               "Standard": f"{row.garment_evidence.snapshot['chart']['code']} v{row.garment_evidence.snapshot['chart']['version']}",
+                               "Timestamp": row.inspection_datetime} for row in records], hide_index=True, use_container_width=True)
+                standard_ids = db.scalars(select(GarmentInspectionEvidence.chart_id).join(
+                    Inspection, Inspection.id == GarmentInspectionEvidence.inspection_id).where(
+                        Inspection.inspection_session_id == current.id).distinct())
+                versions = sorted({_chart_label(db.get(GarmentChart, chart_id)) for chart_id in standard_ids})
+                st.caption("Standards used: " + (", ".join(versions) if versions else "None"))
+                if records:
+                    record_map = {row.id: row for row in records}
+                    selected_id = st.selectbox("Inspect saved measurement history", list(record_map),
+                                               format_func=lambda key: record_map[key].inspection_number,
+                                               key="garment_history_inspection")
+                    selected_record = record_map[selected_id]
+                    st.dataframe([{"Dimension": item.dimension_name, "Measured (cm)": item.actual_cm,
+                                   "Allowed minimum (cm)": item.lower_limit_cm,
+                                   "Allowed maximum (cm)": item.upper_limit_cm,
+                                   "Result": item.status, "Reason": item.quality_notes}
+                                  for item in selected_record.measurements], hide_index=True, use_container_width=True)
+            if current.status == "ACTIVE" and st.button("Finish Session", key="garment_finish_session", disabled=not total):
+                from core.inspection_sessions import finish_session
+                finish_session(db, current)
+                state.garment_review = None
+                state.garment_clear_upload = True
+                state.capture_generation = state.get("capture_generation", 0) + 1
+                from core.inspection_sessions import reset_garment_transients
+                reset_garment_transients(state)
+                st.rerun()
+            if current.status == "FINISHED" and st.button("Start Another Session", key="garment_new_after_finish"):
+                state.pop("garment_session_id", None)
+                state.pop("garment_active_chart_id", None)
+                state.garment_show_history = False
+                state.garment_review = None
+                st.rerun()
+            return
+        active_sessions = list(db.scalars(select(InspectionSession).where(InspectionSession.status == "ACTIVE")
+                                          .order_by(InspectionSession.updated_at.desc())))
+        if active_sessions:
+            choices = {item.id: item for item in active_sessions}
+            selected = st.selectbox("Resume inspection session", list(choices), key="garment_resume_id",
+                                    format_func=lambda key: f"{choices[key].session_key} · {choices[key].name or 'Unnamed'}")
+            if st.button("Resume Session"):
+                state.garment_session_id = selected
+                state.garment_active_chart_id = choices[selected].active_chart_id
+                state.garment_review = None
+                state.pop("captured_bgr", None)
+                state.pop("garment_outline_cache", None)
+                st.rerun()
+        charts = list(db.scalars(select(GarmentChart).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
+        charts = [item for item in charts if eligible_entries(item)]
+        if not charts:
+            st.info("Approve a shirt or trouser standard to begin an inspection session.")
+            return
+        mapping = {item.id: item for item in charts}
+        with st.form("garment_start_session"):
+            chart_id = st.selectbox("Approved active standard", list(mapping),
+                                    format_func=lambda key: _chart_label(mapping[key]))
+            name = st.text_input("Session name (optional)")
+            batch = st.text_input("Batch number (optional)")
+            operator = st.text_input("Operator (optional)")
+            notes = st.text_area("Notes (optional)")
+            submit = st.form_submit_button("Start Inspection Session")
+        if submit:
+            from core.inspection_sessions import start_session
+            record = start_session(db, mapping[chart_id], name=name, batch_number=batch, operator_name=operator, notes=notes)
+            state.garment_session_id = record.id
+            state.garment_active_chart_id = record.active_chart_id
+            state.garment_review = None
+            st.rerun()
+
+
 def _review_and_save(session, image, identity, source_type, chart, declared, entries,
-                     outline, view, scale, work, category_method, model_review):
+                     outline, view, scale, work, category_method, model_review,
+                     inspection_session_id=None, session_batch=None, session_operator=None):
     if work["saved_id"]:
         from database.repositories import InspectionRepository
         saved = InspectionRepository(session).get(work["saved_id"])
@@ -231,8 +399,11 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
                                    f"{saved.inspection_number}.pdf", "application/pdf")
             except (OSError, ValueError, LayoutError) as exc:
                 st.warning(f"Inspection saved. PDF generation failed: {exc}")
-        if st.button("Start a new garment inspection"):
-            st.session_state.garment_review = None
+        if st.button("Add Next Garment"):
+            st.session_state.garment_clear_upload = True
+            st.session_state.capture_generation = st.session_state.get("capture_generation", 0) + 1
+            from core.inspection_sessions import reset_garment_transients
+            reset_garment_transients(st.session_state)
             st.rerun()
         return
     st.subheader("Review points of measurement")
@@ -326,20 +497,21 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
             st.caption("Eligible sizes come first. Score is the mean absolute deviation divided by the applicable tolerance. For a zero tolerance the target is the divisor.")
             st.dataframe(match.ranking, hide_index=True, use_container_width=True)
     with st.form("garment_save"):
-        operator = st.text_input("Inspection operator")
-        batch = st.text_input("Garment batch (optional)")
-        save = st.form_submit_button("Save garment inspection", type="primary")
+        operator = st.text_input("Inspection operator", value=session_operator or "")
+        batch = st.text_input("Garment batch (optional)", value=session_batch or "")
+        save = st.form_submit_button("Review and Save", type="primary")
     if not save:
         return
     captured = st.session_state.get("capture_timestamp")
     try:
         record = save_garment(
             session, chart=chart, declared=declared, original=image, outline=outline, view=view, scale=scale,
-            proposals=proposals, reviews=reviews, flat_confirmed=True, operator=operator, batch=batch,
+            proposals=proposals, reviews=reviews, flat_confirmed=True, operator=operator.strip() or "Operator", batch=batch,
             source=identity[0] or "frame", camera_id=identity[1], source_type=source_type,
             captured_at=datetime.fromtimestamp(captured, timezone.utc) if captured else None,
             request_id=work["request_id"], corrections=work["events"],
-            category_method=category_method, warnings=work["warnings"], model_review=model_review)
+            category_method=category_method, warnings=work["warnings"], model_review=model_review,
+            inspection_session_id=inspection_session_id)
     except (ValueError, RepositoryError, OSError, IntegrityError, VisionError) as exc:
         st.error(str(exc))
         return

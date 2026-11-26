@@ -1,6 +1,14 @@
 # Garment inspection
 
-In **Measurement Studio**, use **Capture** and **Calibrate**, then open **Garment inspection** and select **Analyze garment**. Use an upload, camera snapshot, or video frame.
+## Standard-based sequential inspection sessions
+
+An operator starts a session by selecting an approved shirt or trouser chart version. The session stores its active chart in SQLite and the Streamlit session state. Each image is uploaded or captured separately and creates one independently identified inspection. There is no expected garment quantity and no fixed photo count. Use **Add Next Garment** to continue with the same active chart, or **Change Standard** to explicitly apply another approved chart to later inspections. Each saved inspection retains its exact chart version and complete measurement evidence; later chart revisions do not recalculate history.
+
+Session name, batch, operator and notes are optional. **Resume Session** restores the active chart and prior saved inspection list after a browser or application restart. **View Inspection History** shows per-garment IDs, status, time and standard version. **Finish Session** records the completed session after at least one saved inspection. Each garment remains available in Inspection History for its PDF and existing report/export tools. The saved session's total and PASS/FAIL/INCOMPLETE counts are shown at the top.
+
+After saving, **Add Next Garment** clears the prior image, manual landmark selections and per-image calibration. A verified fixed-station profile remains configured and is checked against the new frame by the existing calibration safeguards. Uploaded-image calibration is never reused for another garment.
+
+In **Measurement Studio → Garment inspection**, start or resume a session with an approved standard first. Capture or upload one image at a time, calibrate it, and select **Measure and Evaluate**. Review the measurements and choose **Review and Save** before using **Add Next Garment**.
 
 1. Lay one garment upright on the table with the waistband or collar at the top, the full outline visible, and the sleeves or legs separated. Use a background that contrasts with the garment. Left and right refer to the sides of the working image. Use the view and orientation approved for that chart.
 2. For a per-image scale, enter an independently measured physical reference in **Calibrate** and confirm it on the garment tab. Two-point scale requires an overhead camera.

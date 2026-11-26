@@ -393,6 +393,49 @@ def generate_inspection_pdf(
     return dest_path
 
 
+def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes:
+    """Build a portable summary PDF for a saved sequential inspection session."""
+    if not inspections:
+        raise ValueError("A session PDF requires at least one saved inspection.")
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=letter, leftMargin=36, rightMargin=36,
+                            topMargin=36, bottomMargin=36)
+    styles = getSampleStyleSheet()
+    counts = {status: sum(row.overall_status == status for row in inspections)
+              for status in ("PASS", "FAIL", "INCOMPLETE")}
+    story = [Paragraph("Garment Inspection Session", styles["Title"]),
+             Paragraph(f"Session: {escape(session_record.session_key)} · {escape(session_record.name or 'Unnamed')}", styles["Normal"]),
+             Paragraph(f"Batch: {escape(session_record.batch_number or '-')} · Operator: {escape(session_record.operator_name or '-')}", styles["Normal"]),
+             Paragraph(f"Total: {len(inspections)} · PASS: {counts['PASS']} · FAIL: {counts['FAIL']} · INCOMPLETE: {counts['INCOMPLETE']}", styles["Normal"]),
+             Spacer(1, 12)]
+    rows = [["Inspection ID", "Timestamp", "Result", "Standard", "Version", "Measurements and accepted ranges"]]
+    for inspection in inspections:
+        evidence = inspection.garment_evidence
+        chart = evidence.snapshot["chart"] if evidence else {}
+        pom_lines = []
+        for measurement in inspection.measurements:
+            actual = f"{measurement.actual_cm:.2f} cm" if measurement.actual_cm is not None else "Missing/invalid"
+            pom_lines.append(f"{escape(measurement.dimension_name)}: {actual}; allowed {measurement.lower_limit_cm:.2f}-{measurement.upper_limit_cm:.2f} cm; {escape(measurement.status)}"
+                             + (f" ({escape(measurement.quality_notes)})" if measurement.quality_notes else ""))
+        measure_cell = Paragraph("<br/>".join(pom_lines) or "No saved measurement rows", styles["BodyText"])
+        rows.append([inspection.inspection_number, inspection.inspection_datetime.strftime("%Y-%m-%d %H:%M UTC"),
+                     inspection.overall_status, str(chart.get("code", "")), str(chart.get("version", "")), measure_cell])
+    table = Table(rows, repeatRows=1, colWidths=[105, 100, 55, 65, 45, 170])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#cbd5e1")),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f1f5f9")]),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(table)
+    doc.build(story)
+    return output.getvalue()
+
+
 def export_inspections_to_csv(inspections: list[Inspection]) -> str:
     """Export a list of inspections to RFC 4180 CSV string format."""
     output = io.StringIO()

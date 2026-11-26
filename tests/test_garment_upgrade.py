@@ -17,6 +17,7 @@ from core.garment_vision import (CategoryPrediction, InstanceCandidate, NamedLan
                                  detect_outline, measure_path, path_issue, propose_landmarks, valid_mask)
 from database.engine import Base, build_engine, get_database_url, get_db_session, init_db
 from database.models import GarmentChart
+from database.models import Inspection, InspectionSession
 from database.repositories import (InspectionRepository, ProductRepository, ProductVariantRepository,
                                    SpecificationRepository, StationRepository)
 from synthetic_images import crisp_params
@@ -252,6 +253,8 @@ def test_review_snapshot_and_pdf_agree_after_reopen(chart_db, tmp_path, monkeypa
         scale = check_scale(session, profile, frame_size=(450, 360), camera_id="sample", source_type="image_upload",
                             same_frame=True, reference_confirmed=True)
         entries = eligible_entries(chart)
+        from core.inspection_sessions import start_session
+        inspection_session = start_session(session, chart, name="Sequential QA", batch_number="REGRESSION")
         proposals, _ = propose_landmarks(result, "SHIRT", "Front", chart.protocol, scale.pixels_per_cm)
         points = tuple((float(x), float(y)) for x, y in proposals["bottom_hem_width"].points)
         reviews = {"chest_width": Review("MANUAL", proposals["chest_width"].points, (170, 127)),
@@ -268,14 +271,31 @@ def test_review_snapshot_and_pdf_agree_after_reopen(chart_db, tmp_path, monkeypa
         args = dict(chart=chart, declared=entries[0], original=scene("SHIRT"), outline=result,
                     view="Front", scale=scale, proposals=proposals, reviews=reviews, flat_confirmed=True,
                     operator="QA <Tester>", batch="REGRESSION", source="test-shirt.png", camera_id="sample",
-                    source_type="image_upload", captured_at=None, request_id=request_id)
+                    source_type="image_upload", captured_at=None, request_id=request_id,
+                    inspection_session_id=inspection_session.id)
         record = save_garment(session, **args)
         record_id = record.id
+        assert record.inspection_session_id == inspection_session.id
         assert save_garment(session, **args).id == record_id
+        second_record = save_garment(session, **{**args, "request_id": uuid4(), "source": "test-shirt-2.png"})
+        assert second_record.id != record_id
+        assert second_record.inspection_number != record.inspection_number
+        assert second_record.inspection_session_id == inspection_session.id
+        for index in range(98):
+            session.add(Inspection(inspection_number=f"GAR-SESSION-{index:03d}",
+                                   inspection_session_id=inspection_session.id,
+                                   product_variant_id=entries[0].specification.product_variant_id,
+                                   specification_id=entries[0].specification_id,
+                                   operator_name="QA", overall_status="PASS"))
+        session.flush()
         revised = chart_payload()
         revised["version"] = "02"
         revised["entries"][0]["dimensions"][0]["target_cm"] = 14
-        approve_chart(session, revised, approver="QA Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+        revised_chart = approve_chart(session, revised, approver="QA Tester", credential="test-only", manufacturer_review="Fixture approval QA-01")
+        from core.inspection_sessions import change_standard
+        change_standard(session, inspection_session, revised_chart)
+        assert record.garment_evidence.snapshot["chart"]["version"] == "01"
+        revised_chart_id = revised_chart.id
     init_db(chart_db)
     with get_db_session(chart_db) as session:
         record = InspectionRepository(session).get(record_id)
@@ -284,8 +304,20 @@ def test_review_snapshot_and_pdf_agree_after_reopen(chart_db, tmp_path, monkeypa
         assert saved.snapshot["measurements"]["bottom_hem_width"]["status"] == "CORRECTED"
         assert saved.snapshot["measurements"]["chest_width"]["landmarks"][0]["confidence"] is None
         assert record.overall_status == "PASS"
+        assert record.inspection_session_id == inspection_session.id
         assert record.measurements[0].expected_cm == 12
         assert record.measurements[0].actual_cm == saved.snapshot["measurements"]["chest_width"]["actual_cm"]
+        from core.inspection_sessions import resume_session, session_summary
+        restored_session = resume_session(session, inspection_session.id)
+        assert restored_session.active_chart_id == revised_chart_id
+        summary = session_summary(session, restored_session)
+        assert summary["total"] == 100 and len(set(summary["inspection_ids"])) == 100
+        assert summary["PASS"] == 100 and summary["FAIL"] == 0 and summary["INCOMPLETE"] == 0
+        assert summary["standard_versions"] == [("TEST", "01")]
+        assert reporting.generate_session_pdf(restored_session, summary["inspections"]).startswith(b"%PDF")
+        from core.inspection_sessions import finish_session
+        finish_session(session, restored_session)
+        assert restored_session.status == "FINISHED" and restored_session.finished_at is not None
         rendered = []
         original_paragraph = reporting.Paragraph
 
@@ -405,6 +437,8 @@ def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
     app.session_state["capture_source_type"] = "image_upload"
     app.run(timeout=60)
     assert not app.exception
+    next(widget for widget in app.button if widget.label == "Start Inspection Session").click().run(timeout=60)
+    assert app.session_state["garment_session_id"]
     app.button(key="garment_analyze").click().run(timeout=60)
     assert not app.exception
     category = next(widget for widget in app.selectbox if widget.label == "Garment category")
@@ -427,7 +461,7 @@ def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
     app.button(key="garment_mark_apply_bottom_hem_width").click().run(timeout=60)
     assert not app.exception
     next(w for w in app.text_input if w.label == "Inspection operator").set_value("Studio Test")
-    next(w for w in app.button if w.label == "Save garment inspection").click().run(timeout=60)
+    next(w for w in app.button if w.label == "Review and Save").click().run(timeout=60)
     assert not app.exception
     assert any("Saved GAR-" in item.value and "INCOMPLETE" in item.value for item in app.success)
     with get_db_session(chart_db) as session:
@@ -800,3 +834,64 @@ def test_real_onnx_runtime_executes_local_synthetic_graphs(tmp_path):
     proposals, points, crop, error = assemble_model_proposals(result, "SHIRT", {"shoulder_width": {}},
                                                               None, bundle.landmarks)
     assert set(proposals) == {"shoulder_width"} and len(points) == 2 and crop and not error
+
+
+def test_sequential_session_keeps_and_explicitly_switches_version(chart_db):
+    from core.inspection_sessions import change_standard, finish_session, resume_session, start_session
+
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, chart_payload(), approver="Tester", credential="test-only",
+                              manufacturer_review="Fixture approval QA-02")
+        record = start_session(session, chart, name="Line A", batch_number="B-42", operator_name="Op")
+        session_id, chart_id = record.id, chart.id
+    # A fresh ORM session simulates application restart.
+    with get_db_session(chart_db) as session:
+        restored = resume_session(session, session_id)
+        assert restored.active_chart_id == chart_id
+        assert restored.name == "Line A" and restored.batch_number == "B-42"
+        assert restored.inspections == []  # one garment is a valid session
+        revised_payload = chart_payload()
+        revised_payload["version"] = "02"
+        revised = approve_chart(session, revised_payload, approver="Tester", credential="test-only",
+                                manufacturer_review="Fixture approval QA-03")
+        change_standard(session, restored, revised)
+        assert resume_session(session, session_id).active_chart_id == revised.id
+        assert session.get(GarmentChart, chart_id).version == "01"
+        with pytest.raises(ValueError, match="at least one"):
+            finish_session(session, restored)
+
+
+def test_one_saved_garment_session_can_finish(chart_db):
+    from core.inspection_sessions import finish_session, session_summary, start_session
+
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, chart_payload(), approver="Tester", credential="test-only",
+                              manufacturer_review="Fixture approval QA-04")
+        declared = eligible_entries(chart)[0]
+        record = start_session(session, chart)
+        session.add(Inspection(inspection_number="GAR-ONE-ONLY", inspection_session_id=record.id,
+                               product_variant_id=declared.specification.product_variant_id,
+                               specification_id=declared.specification_id,
+                               operator_name="QA", overall_status="INCOMPLETE"))
+        session.flush()
+        summary = session_summary(session, record)
+        assert summary["total"] == 1 and summary["INCOMPLETE"] == 1
+        finish_session(session, record)
+        assert record.status == "FINISHED"
+
+
+def test_next_garment_clears_manual_and_image_state_but_keeps_verified_station():
+    from core.inspection_sessions import reset_garment_transients
+
+    state = {"garment_session_id": 7, "captured_bgr": object(), "working_bgr": object(),
+             "calibration": object(), "manual_measurements": {"chest": object()},
+             "manual_two_point_length_cm": 25.0, "manual_two_point_length_confirmed": True,
+             "garment_mark_points_chest": [(1, 2)], "garment_outline_cache": object(),
+             "station_id": 4, "station_calibration_profile_id": 9}
+    reset_garment_transients(state)
+    assert "captured_bgr" not in state and "calibration" not in state
+    assert "manual_measurements" not in state and "garment_mark_points_chest" not in state
+    assert state["manual_two_point_length_cm"] == 0.0
+    assert state["manual_two_point_length_confirmed"] is False
+    assert state["garment_session_id"] == 7
+    assert state["station_id"] == 4 and state["station_calibration_profile_id"] == 9

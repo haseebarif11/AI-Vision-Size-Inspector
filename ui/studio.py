@@ -73,6 +73,9 @@ def render_studio() -> None:
 
 def _capture_tab():
     settings = st.session_state.settings
+    if st.session_state.pop("garment_clear_upload", False):
+        st.session_state.pop("measurement_photo", None)
+        st.session_state.pop("photo_upload_changed", None)
     upload = st.file_uploader(
         "Upload a photo to measure it", type=["png", "jpg", "jpeg"], key="measurement_photo",
         on_change=lambda: st.session_state.update(photo_upload_changed=True),
@@ -95,7 +98,8 @@ def _capture_tab():
                 store_captured_frame(None, None, None, None)
     preview = st.empty()
     st.subheader("Browser camera")
-    snapshot = st.camera_input("Take a snapshot in the browser")
+    snapshot = st.camera_input("Take a snapshot in the browser",
+                               key=f"browser_camera_{st.session_state.get('capture_generation', 0)}")
     if snapshot is not None and st.button("Use browser snapshot"):
         image = guard(
             lambda: load_image_bytes(

@@ -288,6 +288,7 @@ class Inspection(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     inspection_number = Column(String(64), unique=True, nullable=False, index=True)
+    inspection_session_id = Column(Integer, ForeignKey("inspection_sessions.id", ondelete="SET NULL"), nullable=True, index=True)
     product_variant_id = Column(Integer, ForeignKey("product_variants.id", ondelete="RESTRICT"), nullable=False, index=True)
     specification_id = Column(Integer, ForeignKey("measurement_specifications.id", ondelete="RESTRICT"), nullable=False, index=True)
     camera_id = Column(String(64), nullable=True)
@@ -317,6 +318,7 @@ class Inspection(Base):
     station = relationship("InspectionStation")
     station_calibration_profile = relationship("StationCalibrationProfile")
     garment_evidence = relationship("GarmentInspectionEvidence", uselist=False, cascade="all, delete-orphan")
+    inspection_session = relationship("InspectionSession", back_populates="inspections")
     measurements = relationship(
         "InspectionMeasurement",
         back_populates="inspection",
@@ -399,6 +401,26 @@ class GarmentInspectionEvidence(Base):
     suggested_size = Column(String(32), nullable=True)
     match_status = Column(String(32), nullable=False)
     snapshot = Column(JSON, nullable=False)
+
+
+class InspectionSession(Base):
+    """Durable sequential garment inspection session and its active approved chart."""
+    __tablename__ = "inspection_sessions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    session_key = Column(String(64), unique=True, nullable=False, index=True)
+    name = Column(String(128), nullable=True)
+    batch_number = Column(String(64), nullable=True, index=True)
+    operator_name = Column(String(64), nullable=True)
+    notes = Column(Text, nullable=True)
+    active_chart_id = Column(Integer, ForeignKey("garment_charts.id", ondelete="RESTRICT"), nullable=False)
+    status = Column(String(16), nullable=False, default="ACTIVE", index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+
+    active_chart = relationship("GarmentChart")
+    inspections = relationship("Inspection", back_populates="inspection_session", order_by="Inspection.inspection_datetime")
 
 
 class AccuracySample(Base):
