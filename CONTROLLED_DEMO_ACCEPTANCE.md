@@ -42,7 +42,7 @@ python scripts/run_controlled_demo_acceptance.py
 python -m pytest -q tests/test_demo_garment_measurement.py tests/test_measurement.py tests/test_simple_garment_standards.py tests/test_station_calibration.py
 ```
 
-The acceptance script generated an isolated SQLite database, saved two backend inspection rows in one session, verified the PDF reports against saved simulated centimetre values, checked the simulation wording, and compared CSV pixel/centimetre evidence to SQLite. The acceptance script passed. The selected acceptance suite yielded **56 passed**. The full project suite after the latest UI update yielded **189 passed, 1 skipped**. The asymmetric-range browser display was not repeated after these changes; its calculation, UI inputs, and PDF/CSV backend outputs were covered by the automated checks. None of these results validates factory physical measurement accuracy.
+Acceptance script generated a temporary **isolated SQLite database**, saved two real backend inspection rows in one session, verified both PDF files contain matching simulated centimeter results and avoid the incorrect calibrated-surface claim, and compared CSV JSON pixel/centimeter evidence to SQLite. The test run yielded **56 passed**. A broader selected run included **107 passed, 1 skipped, 13 Streamlit-dependent failures** solely because Streamlit is not installed in this environment; it is not a clean full-suite result. A Streamlit browser upload and report download remain **unverified in this environment**. None of these results validates factory physical measurement accuracy.
 
 ## Generated files
 - `tests/fixtures/controlled_demo/`: two input images

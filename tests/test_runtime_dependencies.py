@@ -12,5 +12,15 @@ def test_all_requirements_are_installed_in_the_test_environment():
         try:
             distribution(name)
         except PackageNotFoundError:
+            if name in ("opencv-contrib-python-headless", "opencv-python-headless"):
+                try:
+                    distribution("opencv-python-headless")
+                    continue
+                except PackageNotFoundError:
+                    try:
+                        distribution("opencv-contrib-python-headless")
+                        continue
+                    except PackageNotFoundError:
+                        pass
             missing.append(name)
     assert not missing, f"Missing requirements.txt distributions: {', '.join(missing)}"

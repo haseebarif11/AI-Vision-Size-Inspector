@@ -25,9 +25,9 @@ In **Automatic Garment Inspection**:
 5. Save your inspection, then choose **Add Next Garment**; the active standard is retained.
 
 ## Verification performed here
-- Focused tests covering the Real Mode marker flow, saved source image, automatic demo flow, session resume, and Measurement Studio navigation: **68 passed**.
-- Full project suite in the project test environment: **189 passed, 1 skipped**.
-- Headless Streamlit AppTest confirmed that an image without the printed marker retains pixel evidence and cannot produce physical centimetre values, while a marker must be explicitly confirmed before physical measurements are enabled.
-- A generated marker fixture checked code-path consistency. No physical print-and-ruler validation or browser automation was performed for this ZIP update. These tests do not establish physical measurement accuracy.
-- Calibration with one coplanar marker can still be inaccurate if the garment is wrinkled, elevated above the marker, or viewed obliquely. Verify the printed target with a physical ruler and compare garment measurements with independent physical measurements before factory use.
+- 65 focused tests passed, including shared automatic T-shirt geometry, marker detection and independent scale confirmation/denial, prior demo measurement tests, measurement/station calibration and failure handling tests.
+- The real marker path was also checked using a computer-generated marker and an automatic shirt fixture. This proves code-path consistency, NOT that a printed marker has a verified physical size.
+- Python compilation succeeded.
+- Streamlit browser acceptance was **not** run in this environment because Streamlit is not installed here. The full application test suite has not been independently rerun.
+- Calibration using a single coplanar marker can still be inaccurate if the garment is wrinkled, elevated above the marker, or viewed obliquely. Verify camera/table geometry and physical measurements before factory use.
 - The silhouette algorithm remains a constrained T-shirt approximation and may return INCOMPLETE for poor contrast, cropping, folds, multiple garments, or non-T-shirt silhouettes. It is not trained industrial garment landmark detection and has not been validated against manufacturer POM ground truth.
