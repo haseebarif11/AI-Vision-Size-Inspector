@@ -16,7 +16,7 @@ from sqlalchemy import select
 from core.decision_engine import evaluate_inspection
 from core.garment_protocol import PROTOCOL_VERSION, PROTOCOLS
 from database.models import GarmentChart, GarmentChartEntry, ProductVariant
-from database.repositories import CustomerRepository, SpecificationRepository
+from database.repositories import CustomerRepository, ProductRepository, ProductVariantRepository, SpecificationRepository
 
 CHART_FIELDS = ("code", "version", "category", "brand", "manufacturer", "customer",
                 "style", "fit_system", "fit_type", "effective_date", "protocol_version")
@@ -212,10 +212,59 @@ def eligible_entries(chart):
     if (chart.effective_date > date.today() or not chart.product.active
             or chart.product.category.upper() not in {chart.category, "GARMENT", "SPORTSWEAR"}):
         return []
-    return [entry for entry in chart.entries if entry.specification.is_approved
+    quick_test = chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED"
+    return [entry for entry in chart.entries if (entry.specification.is_approved or
+                                                  (quick_test and entry.specification.status == "OPERATOR_DEFINED"))
             and entry.specification.product_variant.active
             and entry.specification.product_variant.SKU == entry.sku
             and entry.specification.product_variant.size == entry.size]
+
+
+def create_operator_standard(session, *, category: str, size: str, dimensions: list[dict],
+                             common_tolerance: float, operator: str = "") -> GarmentChart:
+    """Persist an explicitly unapproved, one-size quick-test chart using the normal POM validator."""
+    from datetime import date
+    category = str(category).strip().upper()
+    size = _text({"size": size}, "size", 32)
+    common_tolerance = _number(common_tolerance, "Common tolerance", minimum=0)
+    normalized = []
+    for item in dimensions:
+        lower = item.get("lower_tolerance_cm", common_tolerance)
+        upper = item.get("upper_tolerance_cm", common_tolerance)
+        pom = PROTOCOLS.get(category, {}).get(item.get("dimension"))
+        if pom is None:
+            raise ValueError("Choose valid measurement points for the selected garment category.")
+        if pom.offset and (item.get("offset_cm") is None or float(item["offset_cm"]) <= 0):
+            raise ValueError(f"{item['dimension']} requires an explicit positive protocol offset; zero is not assumed.")
+        normalized.append({"dimension": item["dimension"], "target_cm": item["target_cm"],
+                           "lower_tolerance_cm": lower, "upper_tolerance_cm": upper, "unit": "cm",
+                           "required": item.get("required", True), "basis": item.get("basis", "direct"),
+                           **({"offset_cm": item["offset_cm"]} if pom.offset else {})})
+    token = __import__("uuid").uuid4().hex.upper()
+    payload = validate_chart({"code": f"QT-{token[:12]}", "version": "1", "category": category,
+        "brand": "Operator defined", "manufacturer": "Not manufacturer approved", "customer": "Quick test",
+        "style": "Operator defined", "fit_system": "Not specified", "fit_type": "Not specified",
+        "effective_date": date.today().isoformat(), "protocol_version": PROTOCOL_VERSION,
+        "entries": [{"size": size, "sku": f"QT-{token}", "dimensions": normalized}]})
+    product = ProductRepository(session).create(f"QT-{token}", f"Quick test {category} {size}", category.lower())
+    variant = ProductVariantRepository(session).create(product.id, size, payload["entries"][0]["sku"])
+    chart = GarmentChart(product_id=product.id, code=payload["code"], version=payload["version"],
+        category=category, effective_date=date.today(), approved_by="OPERATOR_DEFINED — NOT MANUFACTURER APPROVED",
+        protocol={d["dimension"]: {key: d[key] for key in ("basis", "offset_cm", "required") if key in d}
+                  for d in payload["entries"][0]["dimensions"]},
+        metadata_snapshot={**{key: payload[key] for key in CHART_FIELDS},
+                           "standard_mode": "OPERATOR_DEFINED", "approval_status": "NOT_MANUFACTURER_APPROVED",
+                           "operator": str(operator).strip() or None, "common_tolerance_cm": common_tolerance})
+    session.add(chart)
+    session.flush()
+    spec = SpecificationRepository(session).create(variant.id, f"Quick test {chart.code}", revision="1",
+        notes="OPERATOR_DEFINED / NOT_MANUFACTURER_APPROVED", status="OPERATOR_DEFINED")
+    for dim in payload["entries"][0]["dimensions"]:
+        SpecificationRepository(session).add_dimension(spec.id, dim["dimension"], dim["target_cm"],
+            dim["lower_tolerance_cm"], dim["upper_tolerance_cm"], required=dim["required"], unit="cm")
+    chart.entries.append(GarmentChartEntry(specification_id=spec.id, size=size, sku=variant.SKU))
+    session.flush()
+    return chart
 
 
 @dataclass(frozen=True)

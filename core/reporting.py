@@ -213,7 +213,9 @@ def generate_inspection_pdf(
             f"Suggested size {garment.suggested_size or 'Unavailable'} | {garment.match_status}",
             f"Chart #{garment.chart_id} {chart['code']} v{chart['version']} | {chart['style']} | "
             f"{chart['brand']} / {chart['manufacturer']} / {chart['customer']} | {chart['fit_system']} / {chart['fit_type']}",
-            f"Protocol {chart['protocol_version']} | Effective {chart['effective_date']} | Approved by {chart['approved_by']}",
+            ("OPERATOR_DEFINED / NOT_MANUFACTURER_APPROVED · QUICK TEST STANDARD"
+             if chart.get("standard_mode") == "OPERATOR_DEFINED" else
+             f"Protocol {chart['protocol_version']} | Effective {chart['effective_date']} | Approved by {chart['approved_by']}"),
             f"{snapshot['calibration_verification']} | {snapshot['calibration_reason']}",
             f"Source {snapshot['source']} | Segmentation {snapshot['segmentation_version']} | {snapshot['coordinate_space']}",
             snapshot["match"]["reason"],
@@ -408,7 +410,7 @@ def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes
              Paragraph(f"Batch: {escape(session_record.batch_number or '-')} · Operator: {escape(session_record.operator_name or '-')}", styles["Normal"]),
              Paragraph(f"Total: {len(inspections)} · PASS: {counts['PASS']} · FAIL: {counts['FAIL']} · INCOMPLETE: {counts['INCOMPLETE']}", styles["Normal"]),
              Spacer(1, 12)]
-    rows = [["Inspection ID", "Timestamp", "Result", "Standard", "Version", "Measurements and accepted ranges"]]
+    rows = [["Inspection ID", "Timestamp", "Result", "Standard / provenance", "Version", "Measurements and accepted ranges"]]
     for inspection in inspections:
         evidence = inspection.garment_evidence
         chart = evidence.snapshot["chart"] if evidence else {}
@@ -418,9 +420,13 @@ def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes
             pom_lines.append(f"{escape(measurement.dimension_name)}: {actual}; allowed {measurement.lower_limit_cm:.2f}-{measurement.upper_limit_cm:.2f} cm; {escape(measurement.status)}"
                              + (f" ({escape(measurement.quality_notes)})" if measurement.quality_notes else ""))
         measure_cell = Paragraph("<br/>".join(pom_lines) or "No saved measurement rows", styles["BodyText"])
+        quick = chart.get("standard_mode") == "OPERATOR_DEFINED"
+        result = f"TEST {inspection.overall_status}" if quick else inspection.overall_status
+        standard = (f"{chart.get('code', '')} · QUICK TEST · NOT MANUFACTURER APPROVED" if quick
+                    else str(chart.get("code", "")))
         rows.append([inspection.inspection_number, inspection.inspection_datetime.strftime("%Y-%m-%d %H:%M UTC"),
-                     inspection.overall_status, str(chart.get("code", "")), str(chart.get("version", "")), measure_cell])
-    table = Table(rows, repeatRows=1, colWidths=[105, 100, 55, 65, 45, 170])
+                     result, standard, str(chart.get("version", "")), measure_cell])
+    table = Table(rows, repeatRows=1, colWidths=[90, 92, 55, 110, 38, 155])
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),

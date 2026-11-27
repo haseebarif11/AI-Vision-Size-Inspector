@@ -19,7 +19,8 @@ from sqlalchemy.orm import selectinload
 
 from core.errors import VisionError
 from config.settings import PROJECT_ROOT
-from core.garment_charts import EXAMPLE_LABEL, approve_chart, catalog_variants, eligible_entries, load_chart, validate_chart
+from core.garment_charts import (EXAMPLE_LABEL, approve_chart, catalog_variants, create_operator_standard,
+                                 eligible_entries, load_chart, validate_chart)
 from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
                                      proposal_review_issue, save_garment)
 from core.garment_models import configured_models
@@ -194,9 +195,12 @@ def _render_create_standard_form():
 
 
 def render_garment_inspection(image, identity, params, *, mask_detector=None, landmark_detector=None):
-    st.subheader("Garment inspection")
-    with st.expander("Import and approve size charts"):
+    st.title("Simple Garment Inspection")
+    st.caption("Enter real garment targets or choose an existing chart. Size labels never create assumed dimensions.")
+    with st.expander("Advanced Settings · Import and approve production standards"):
         render_garment_charts()
+    if not st.session_state.get("garment_session_id"):
+        _render_quick_test_standard()
     _render_session_controls()
     if image is None:
         st.info("Choose or resume a session, then add one garment image in Capture and calibrate it.")
@@ -333,9 +337,66 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                          session_record.operator_name if session_record else None)
 
 
+def _render_quick_test_standard():
+    st.subheader("Create Garment Standard")
+    st.info("QUICK TEST STANDARD · Operator-defined targets for demos/testing. Not manufacturer approved and not for production release.")
+    with st.form("quick_test_standard_form"):
+        category = st.selectbox("Garment type", list(PROTOCOLS), key="quick_standard_category")
+        size_options = ["S", "M", "L", "XL"] if category == "SHIRT" else ["28", "30", "32", "34", "36", "38", "40", "42"]
+        size = st.selectbox("Size", size_options, key="quick_standard_size")
+        names = st.multiselect("Measurements to include", list(PROTOCOLS[category]),
+                               format_func=lambda name: name.replace("_", " ").title(),
+                               default=list(PROTOCOLS[category])[:2], key=f"quick_dimensions_{category}")
+        common = st.number_input("Common tolerance ± (cm)", min_value=0.0, value=1.0, step=0.1,
+                                 key="quick_common_tolerance")
+        advanced = st.checkbox("Advanced Settings · per-measurement tolerance and protocol", key="quick_advanced")
+        values = {}
+        for name in names:
+            pom = PROTOCOLS[category][name]
+            st.markdown(f"**{name.replace('_', ' ').title()}**")
+            cols = st.columns(3 if advanced else 1)
+            values[name] = {"dimension": name,
+                "target_cm": cols[0].number_input(f"{name} expected (cm)", min_value=0.0, value=0.0,
+                    step=0.1, key=f"quick_{category}_{name}_target"), "required": True,
+                "basis": "direct"}
+            values[name]["required"] = st.checkbox(f"{name} is required", value=True,
+                                                    key=f"quick_{category}_{name}_required")
+            if advanced:
+                values[name]["lower_tolerance_cm"] = cols[1].number_input(f"{name} lower tolerance (cm)",
+                    min_value=0.0, value=float(common), step=0.1, key=f"quick_{category}_{name}_lower")
+                values[name]["upper_tolerance_cm"] = cols[2].number_input(f"{name} upper tolerance (cm)",
+                    min_value=0.0, value=float(common), step=0.1, key=f"quick_{category}_{name}_upper")
+                basis_options = ["direct", "double_flat"] if pom.double_flat else ["direct"]
+                values[name]["basis"] = st.selectbox(f"{name} protocol", basis_options,
+                    key=f"quick_{category}_{name}_basis")
+            if pom.offset:
+                values[name]["offset_cm"] = st.number_input(
+                    f"{name} protocol offset (cm) · enter the approved distance", min_value=0.0,
+                    value=0.0, step=0.1, key=f"quick_{category}_{name}_offset")
+        operator = st.text_input("Operator (optional)", key="quick_standard_operator")
+        use = st.form_submit_button("Use This Standard", type="primary")
+    if not use:
+        return
+    try:
+        with get_db_session() as db:
+            chart = create_operator_standard(db, category=category, size=size,
+                dimensions=list(values.values()), common_tolerance=common, operator=operator)
+            from core.inspection_sessions import start_session
+            record = start_session(db, chart, name="Quick test session", operator_name=operator)
+            st.session_state.garment_session_id = record.id
+            st.session_state.garment_active_chart_id = record.active_chart_id
+            st.session_state.garment_review = None
+        st.success("Quick test standard is ready for this session. Provenance: OPERATOR_DEFINED / NOT_MANUFACTURER_APPROVED.")
+        st.rerun()
+    except (ValueError, RepositoryError, IntegrityError) as exc:
+        st.error(str(exc))
+
+
 def _chart_label(chart):
     meta = chart.metadata_snapshot
     sizes = ", ".join(entry.size for entry in chart.entries)
+    if meta.get("standard_mode") == "OPERATOR_DEFINED":
+        return f"QUICK TEST · NOT MANUFACTURER APPROVED · {chart.category} · {chart.code} · Size {sizes}"
     return (f"{chart.product.product_name} · {chart.category} · {chart.code} v{chart.version} · Sizes {sizes} · "
             f"{meta['brand']} · {meta['style']} · "
             f"{meta['fit_system']} / {meta['fit_type']} · {meta['customer']}")
@@ -370,12 +431,15 @@ def _render_session_controls():
                     .order_by(Inspection.inspection_datetime)))
                 history_buffer = StringIO()
                 writer = csv.writer(history_buffer)
-                writer.writerow(["Inspection ID", "Timestamp", "Status", "Standard", "Version", "Dimension",
+                writer.writerow(["Inspection ID", "Timestamp", "Status", "Standard", "Version", "Standard provenance", "Dimension",
                                  "Measured (cm)", "Allowed minimum (cm)", "Allowed maximum (cm)", "Reason", "Image"])
                 for row in all_records:
                     snapshot = row.garment_evidence.snapshot["chart"] if row.garment_evidence else {}
-                    common = [row.inspection_number, row.inspection_datetime.isoformat(), row.overall_status,
-                              snapshot.get("code", ""), snapshot.get("version", "")]
+                    quick = snapshot.get("standard_mode") == "OPERATOR_DEFINED"
+                    common = [row.inspection_number, row.inspection_datetime.isoformat(),
+                              f"TEST {row.overall_status}" if quick else row.overall_status,
+                              snapshot.get("code", ""), snapshot.get("version", ""),
+                              "OPERATOR_DEFINED / NOT_MANUFACTURER_APPROVED" if quick else "APPROVED_PRODUCTION_STANDARD"]
                     if row.measurements:
                         for item in row.measurements:
                             writer.writerow([*common, item.dimension_name, item.actual_cm, item.lower_limit_cm,
@@ -420,10 +484,15 @@ def _render_session_controls():
                     selectinload(Inspection.garment_evidence), selectinload(Inspection.measurements)
                 ).where(Inspection.inspection_session_id == current.id)
                     .order_by(Inspection.inspection_datetime).offset(page * page_size).limit(page_size)))
-                st.dataframe([{"Inspection ID": row.inspection_number, "Status": row.overall_status,
+                st.dataframe([{"Inspection ID": row.inspection_number,
                                "Category": row.garment_evidence.category if row.garment_evidence else "—",
                                "Size": row.garment_evidence.declared_size if row.garment_evidence else "—",
-                               "Standard": f"{row.garment_evidence.snapshot['chart']['code']} v{row.garment_evidence.snapshot['chart']['version']}",
+                               "Standard": (f"{row.garment_evidence.snapshot['chart']['code']} · QUICK TEST · NOT MANUFACTURER APPROVED"
+                                           if row.garment_evidence.snapshot["chart"].get("standard_mode") == "OPERATOR_DEFINED"
+                                           else f"{row.garment_evidence.snapshot['chart']['code']} v{row.garment_evidence.snapshot['chart']['version']}"),
+                               "Status": (f"TEST {row.overall_status}"
+                                          if row.garment_evidence and row.garment_evidence.snapshot["chart"].get("standard_mode") == "OPERATOR_DEFINED"
+                                          else row.overall_status),
                                "Timestamp": row.inspection_datetime} for row in records], hide_index=True, use_container_width=True)
                 st.caption("History lists saved inspection records. Processing attempts that were never saved do not receive an inspection ID and are not counted here.")
                 standard_ids = db.scalars(select(GarmentInspectionEvidence.chart_id).join(
@@ -527,7 +596,9 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
         from database.repositories import InspectionRepository
         saved = InspectionRepository(session).get(work["saved_id"])
         if saved:
-            st.success(f"Saved {saved.inspection_number} · {saved.overall_status}")
+            quick = bool(saved.garment_evidence and saved.garment_evidence.snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED")
+            label = f"TEST {saved.overall_status}" if quick else saved.overall_status
+            st.success(f"Saved {saved.inspection_number} · {label}")
             try:
                 pdf_path = generate_inspection_pdf(saved)
                 st.download_button("Download garment inspection PDF", pdf_path.read_bytes(),
@@ -617,13 +688,17 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
             st.dataframe([{"Landmark": key, "X (px)": item.xy[0], "Y (px)": item.xy[1], "Score": item.score}
                           for key, item in work["named"].items()], hide_index=True, use_container_width=True)
     st.dataframe([
-        {"POM": d.dimension_name, "Required": d.required, "Proposal (px)": evidence[d.dimension_name]["proposed_px"],
-         "Actual (px)": evidence[d.dimension_name]["actual_px"], "Actual (cm)": d.actual_cm, "Target (cm)": d.target_cm,
-         "Lower limit (cm)": d.lower_limit_cm, "Upper limit (cm)": d.upper_limit_cm,
-         "Deviation (cm)": d.signed_deviation_cm, "Result": d.status, "Method": d.measurement_source,
-         "Review": evidence[d.dimension_name]["status"], "Reason": evidence[d.dimension_name]["reason"]}
+        {"Measurement": d.dimension_name.replace("_", " ").title(), "Expected": f"{d.target_cm:.2f} cm",
+         "Actual": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
+         "Difference": f"{d.signed_deviation_cm:+.2f} cm" if d.signed_deviation_cm is not None else "—",
+         "Status": d.status, "Allowed range": f"{d.lower_limit_cm:.2f}–{d.upper_limit_cm:.2f} cm",
+         "Reason": evidence[d.dimension_name]["reason"] or d.quality_notes or ""}
         for d in decision.dimensions], hide_index=True, use_container_width=True)
-    st.write(f"Declared size **{declared.size}** · Inspection **{decision.overall_status}**")
+    quick_test = chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED"
+    result_label = f"TEST {decision.overall_status}" if quick_test else decision.overall_status
+    st.write(f"Declared size **{declared.size}** · Inspection **{result_label}**")
+    if quick_test:
+        st.caption("Operator-defined quick-test standard · Not manufacturer approved · Not for production release.")
     st.write(f"Suggested size **{match.suggested_size or '—'}** · **{match.status}**")
     st.caption(match.reason)
     if match.ranking:

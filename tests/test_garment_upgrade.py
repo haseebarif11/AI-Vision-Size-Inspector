@@ -8,7 +8,8 @@ from uuid import uuid4
 import core.garment_inspection as garment_service
 import core.reporting as reporting
 from core.calibration import calibrate_fixed_table, calibrate_two_point
-from core.garment_charts import (CHART_FIELDS, DIMENSION_FIELDS, EXAMPLE_LABEL, approve_chart, eligible_entries, load_chart,
+from core.garment_charts import (CHART_FIELDS, DIMENSION_FIELDS, EXAMPLE_LABEL, approve_chart,
+                                 create_operator_standard, eligible_entries, load_chart,
                                  suggest_size, validate_chart)
 from core.garment_inspection import GarmentScale, ModelReviewEvidence, Review, check_scale, evaluate_garment, save_garment
 from core.garment_models import ModelBundle, OnnxClassifier, configured_models, load_model_bundle
@@ -166,6 +167,43 @@ def test_create_standard_dimension_state_is_separate_by_size_and_version():
         for variant_id, version in ((1, "01"), (2, "01"), (3, "01"), (1, "02"))
     }
     assert len(keys) == 4
+
+
+@pytest.mark.parametrize(("category", "sizes", "pom"), [
+    ("SHIRT", [("S", 46), ("M", 51), ("L", 56)], "shoulder_width"),
+    ("TROUSER", [("30", 38), ("32", 41), ("34", 44)], "flat_waist_width"),
+])
+def test_quick_test_standards_are_one_size_and_never_copy_targets(chart_db, category, sizes, pom):
+    charts = []
+    with get_db_session(chart_db) as db:
+        for size, target in sizes:
+            chart = create_operator_standard(db, category=category, size=size, common_tolerance=1.0,
+                dimensions=[{"dimension": pom, "target_cm": target, "required": True, "basis": "direct"},
+                            {"dimension": next(n for n in PROTOCOLS[category] if n != pom),
+                             "target_cm": target + 10, "required": True, "basis": "direct"}])
+            charts.append(chart.id)
+            assert chart.metadata_snapshot["standard_mode"] == "OPERATOR_DEFINED"
+            assert chart.entries[0].specification.status == "OPERATOR_DEFINED"
+            assert chart.entries[0].specification.dimensions[0].target_cm == target
+        assert len({entry.size for chart_id in charts for entry in db.get(GarmentChart, chart_id).entries}) == len(sizes)
+        assert [db.get(GarmentChart, chart_id).entries[0].specification.dimensions[0].target_cm
+                for chart_id in charts] == [target for _, target in sizes]
+
+
+def test_quick_test_standard_explicit_offset_and_session_provenance(chart_db):
+    from core.inspection_sessions import start_session
+    with get_db_session(chart_db) as db:
+        with pytest.raises(ValueError, match="explicit positive"):
+            create_operator_standard(db, category="SHIRT", size="M", common_tolerance=1,
+                dimensions=[{"dimension": "chest_width", "target_cm": 50, "offset_cm": 0},
+                            {"dimension": "body_length", "target_cm": 70}])
+        chart = create_operator_standard(db, category="SHIRT", size="M", common_tolerance=1,
+            dimensions=[{"dimension": "chest_width", "target_cm": 50, "offset_cm": 2.5},
+                        {"dimension": "body_length", "target_cm": 70}])
+        assert eligible_entries(chart)
+        record = start_session(db, chart)
+        assert record.active_chart_id == chart.id
+        assert "NOT MANUFACTURER APPROVED" in chart.approved_by
 
 
 @pytest.fixture
