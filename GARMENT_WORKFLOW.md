@@ -1,5 +1,7 @@
 # Garment inspection
 
+For REAL MEASUREMENT and SIMULATION mode behavior, calibration limits, landmark coverage and the repeatable physical validation procedure, see [Garment Measurement Modes and Validation](GARMENT_MEASUREMENT_MODES.md).
+
 ## Standard-based sequential inspection sessions
 
 An operator starts a session by selecting an approved shirt or trouser chart version. The session stores its active chart in SQLite and the Streamlit session state. Each image is uploaded or captured separately and creates one independently identified inspection. There is no expected garment quantity and no fixed photo count. Use **Add Next Garment** to continue with the same active chart, or **Change Standard** to explicitly apply another approved chart to later inspections. Each saved inspection retains its exact chart version and complete measurement evidence; later chart revisions do not recalculate history.

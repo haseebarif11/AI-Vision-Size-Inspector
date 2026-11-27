@@ -7,7 +7,7 @@ from core.garment_protocol import PROTOCOL_VERSION
 from core.inspection_sessions import change_standard, resume_session, start_session
 from database.engine import build_engine, get_db_session, get_database_url, init_db
 from database.models import GarmentChart, InspectionSession
-from database.repositories import ProductRepository, ProductVariantRepository
+from database.repositories import InspectionRepository, ProductRepository, ProductVariantRepository, RepositoryError
 
 
 @pytest.fixture
@@ -57,6 +57,21 @@ def test_quick_test_requires_explicit_positive_offset_and_resumes(database):
         resumed = resume_session(db, session_id)
         assert resumed.status == "ACTIVE" and resumed.active_chart_id == chart_id
         assert "NOT MANUFACTURER APPROVED" in db.get(GarmentChart, chart_id).approved_by
+
+
+def test_operator_defined_record_saving_requires_explicit_test_path(database):
+    with get_db_session(database) as db:
+        chart = create_operator_standard(db, category="SHIRT", size="M", common_tolerance=1,
+            dimensions=[{"dimension": "body_length", "target_cm": 70},
+                        {"dimension": "shoulder_width", "target_cm": 45}])
+        entry = chart.entries[0]
+        arguments = dict(product_variant_id=entry.specification.product_variant_id,
+            specification_id=entry.specification_id, overall_status="PASS", operator_name="QA",
+            measurements=[], inspection_number="SIM-TEST-01")
+        with pytest.raises(RepositoryError, match="approved specification"):
+            InspectionRepository(db).create(**arguments)
+        row = InspectionRepository(db).create(**arguments, allow_operator_defined=True)
+        assert row.overall_status == "PASS"
 
 
 def test_production_standard_still_requires_approval_and_can_be_pinned(database):

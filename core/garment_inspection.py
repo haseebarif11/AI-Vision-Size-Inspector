@@ -31,6 +31,7 @@ class GarmentScale:
     station_id: int | None = None
     station_profile_id: int | None = None
     station_profile_version: int | None = None
+    simulated: bool = False
 
     @property
     def pixels_per_cm(self):
@@ -93,6 +94,27 @@ def check_scale(session, profile, *, frame_size, camera_id, source_type, same_fr
         return empty
     return GarmentScale(profile, "OPERATOR-SUPPLIED PHYSICAL REFERENCE",
                         "Geometry validated using the operator's independently measured reference.")
+
+
+def simulated_garment_scale(pixels_per_cm: float, image_size: tuple[int, int], *,
+                            timestamp: str | None = None) -> GarmentScale:
+    """Create scale evidence for simulated images; it is never physical calibration."""
+    try:
+        scale = float(pixels_per_cm)
+    except (TypeError, ValueError, OverflowError):
+        scale = float("nan")
+    if not math.isfinite(scale) or scale <= 0:
+        return GarmentScale(None, "SIMULATION SCALE REQUIRED",
+                            "Enter a finite positive simulated pixels-per-centimetre value.", simulated=True)
+    width, height = int(image_size[0]), int(image_size[1])
+    profile = CalibrationProfile(method="simulation", valid=True, pixels_per_cm=scale, homography=None,
+        output_size=None, reference_width_cm=None, reference_height_cm=None, reference_length_cm=None,
+        reference_points=[], timestamp=timestamp or datetime.now(timezone.utc).isoformat(), camera_id=None,
+        source="simulation", validation_messages=["Simulated scale; not a physical reference."],
+        image_width=width, image_height=height, perspective_corrected=False,
+        notes="SIMULATED ONLY — not physically verified or production approved.")
+    return GarmentScale(profile, "SIMULATED SCALE — NOT PHYSICALLY VERIFIED",
+                        "Operator-entered simulated scale; not valid for production release.", simulated=True)
 
 
 @dataclass(frozen=True)
@@ -244,7 +266,8 @@ def garment_overlay(outline: Outline, chart_category, decision, evidence, scale,
         return canvas
     # The legend sits below the image so it stays legible without covering keypoints.
     size = max(0.48, min(canvas.shape[1] / 1200, 0.95))
-    legend = [f"{chart_category} | {decision.overall_status} | {scale.status}"]
+    visible_status = f"SIMULATED {decision.overall_status}" if scale.simulated else decision.overall_status
+    legend = [f"{chart_category} | {visible_status} | {scale.status}"]
     for idx, dim in enumerate(decision.dimensions, 1):
         row = evidence[dim.dimension_name]
         points = (row["landmarks"] if layers == "Reviewed" else row["proposed_landmarks"]
@@ -312,7 +335,7 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
     overlay = garment_overlay(outline, chart.category, decision, poms, scale,
                               named=model_review.landmarks if model_review else None)
     calibration_record = None
-    if scale.pixels_per_cm is not None:
+    if scale.pixels_per_cm is not None and not scale.simulated:
         profile = scale.profile
         calibration_record = CalibrationRepository(session).save_record(
             method=profile.method, calibration_data=profile.to_dict(), pixels_per_cm=profile.pixels_per_cm,
@@ -335,12 +358,17 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
         ],
         "match": {**asdict(match), "algorithm_version": "required-tolerance-v1"},
         "source": source, "view": view, "category_method": category_method,
+        "measurement_mode": "SIMULATION" if scale.simulated else "REAL",
+        "simulated_pixels_per_cm": scale.pixels_per_cm if scale.simulated else None,
         "detected_category": outline.category, "segmentation_version": outline.version,
         "flat_layout_confirmed": flat_confirmed, "calibration_verification": scale.status,
         "calibration_reason": scale.reason, "station_profile_version": scale.station_profile_version,
         "coordinate_space": "rectified_image_px" if scale.profile and scale.profile.perspective_corrected else "source_image_px",
         "measurements": poms, "corrections": list(corrections), "decision_reasons": reasons,
         "warnings": [*outline.warnings, *warnings], "overall_status": decision.overall_status,
+        "display_status": (f"SIMULATED {decision.overall_status}" if scale.simulated else
+                           f"TEST {decision.overall_status}" if chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED"
+                           else decision.overall_status),
         "model_evidence": {
             "schema_version": 1, "prediction": asdict(outline.prediction) if outline.prediction else None,
             "confirmed_category": chart.category, "instance_score": outline.instance_score,
@@ -361,12 +389,13 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
             overall_status=decision.overall_status, operator_name=operator, inspection_number=number,
             inspection_session_id=inspection_session_id,
             calibration_id=calibration_record.id if calibration_record else None, station_id=scale.station_id,
-            station_calibration_profile_id=scale.station_profile_id, camera_id=camera_id,
+            station_calibration_profile_id=None if scale.simulated else scale.station_profile_id, camera_id=camera_id,
             batch_number=batch, compliance_score=decision.compliance_score,
             original_image_path=original_path.relative_to(PROJECT_ROOT).as_posix(),
             annotated_image_path=overlay_path.relative_to(PROJECT_ROOT).as_posix(),
             quality_notes=" | ".join([scale.status, *reasons]),
             source_type=source_type, captured_at=captured_at or datetime.now(timezone.utc),
+            allow_operator_defined=chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED",
             measurements=[dict(dim.to_dict(), expected_cm=dim.target_cm) for dim in decision.dimensions],
         )
         record.garment_evidence = GarmentInspectionEvidence(

@@ -22,7 +22,7 @@ from config.settings import PROJECT_ROOT
 from core.garment_charts import (EXAMPLE_LABEL, approve_chart, catalog_variants, create_operator_standard,
                                  eligible_entries, load_chart, validate_chart)
 from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
-                                     proposal_review_issue, save_garment)
+                                     proposal_review_issue, save_garment, simulated_garment_scale)
 from core.garment_models import configured_models
 from core.garment_protocol import PROTOCOLS
 from core.garment_vision import assemble_model_proposals, detect_outline, propose_landmarks
@@ -214,8 +214,21 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     state.garment_active_chart_id = active_session.active_chart_id
     source, camera_id = identity[:2]
     source_type = state.get("capture_source_type") or "unknown"
-    profile = state.get("calibration")
-    frame_key = hashlib.sha256(repr((identity, profile)).encode()).hexdigest()
+    physical_profile = state.get("calibration")
+    image_key = hashlib.sha256(repr(identity).encode()).hexdigest()
+    mode = st.radio("Measurement mode", ["REAL MEASUREMENT", "SIMULATION"], horizontal=True,
+                    key=f"garment_measurement_mode_{image_key}")
+    simulated_ppc = None
+    if mode == "SIMULATION":
+        st.warning("SIMULATION MODE · Entered pixel scale is assumed. Results cannot be physically verified or used for production release.")
+        simulated_ppc = st.number_input("Simulated pixels per centimetre", min_value=0.0, value=0.0,
+                                        step=0.1, key=f"garment_simulated_ppc_{image_key}")
+        scale = simulated_garment_scale(simulated_ppc, (identity[-2], identity[-1]), timestamp=str(identity[2]))
+        profile = scale.profile
+    else:
+        profile = physical_profile
+        scale = None
+    frame_key = hashlib.sha256(repr((identity, mode, profile)).encode()).hexdigest()
     station_id = state.get("station_id")
     station_profile_id = state.get("station_calibration_profile_id")
     if st.button("Measure and Evaluate", key="garment_analyze", type="primary"):
@@ -228,7 +241,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     for detail in models.details:
         st.caption(detail)
     reference_confirmed = False
-    if profile and not station_profile_id and profile.source in {
+    if mode == "REAL MEASUREMENT" and profile and not station_profile_id and profile.source in {
             "manual-two-point", "known-rectangle", "calibration-grid", "aruco"}:
         label = ("I independently measured the reference on the garment plane and confirmed that the camera is directly overhead."
                  if not profile.perspective_corrected else
@@ -236,12 +249,16 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
         reference_confirmed = st.checkbox(label, key=f"garment_reference_{frame_key}")
     with get_db_session() as session:
         try:
-            scale = check_scale(
-                session, profile, frame_size=identity[-2:], camera_id=camera_id,
-                source_type=source_type, reference_confirmed=reference_confirmed,
-                same_frame=(identity == state.get("station_profile_frame") if station_profile_id is not None
-                            else identity == state.get("manual_calibration_frame")),
-                station_id=station_id, station_profile_id=station_profile_id)
+            if mode == "REAL MEASUREMENT":
+                scale = check_scale(
+                    session, profile, frame_size=identity[-2:], camera_id=camera_id,
+                    source_type=source_type, reference_confirmed=reference_confirmed,
+                    same_frame=(identity == state.get("station_profile_frame") if station_profile_id is not None
+                                else identity == state.get("manual_calibration_frame")),
+                    station_id=station_id, station_profile_id=station_profile_id)
+            elif scale.pixels_per_cm is None:
+                st.error(scale.reason)
+                return
             st.caption(f"{scale.status} · {scale.reason}")
             inspection_key = (frame_key, scale.status, repr(params), models.revision, *(getattr(provider, "version", None) for provider in (
                 mask_detector, landmark_detector, models.instances, models.classifier, models.landmarks)))
@@ -418,11 +435,24 @@ def _render_session_controls():
             chart = db.get(GarmentChart, current.active_chart_id)
             st.markdown(f"**ACTIVE STANDARD:** {_chart_label(chart)}")
             st.caption(f"Session {current.session_key} · {current.name or 'Unnamed'} · {current.batch_number or 'No batch'} · {current.status}")
-            status_counts = dict(db.execute(select(Inspection.overall_status, func.count(Inspection.id))
-                                            .where(Inspection.inspection_session_id == current.id)
-                                            .group_by(Inspection.overall_status)).all())
-            total = sum(status_counts.values())
-            st.caption(f"{total} garments saved · PASS {status_counts.get('PASS', 0)} · FAIL {status_counts.get('FAIL', 0)} · INCOMPLETE {status_counts.get('INCOMPLETE', 0)}")
+            saved_rows = list(db.scalars(select(Inspection).options(selectinload(Inspection.garment_evidence))
+                                         .where(Inspection.inspection_session_id == current.id)))
+            total = len(saved_rows)
+            status_counts = Counter()
+            for row in saved_rows:
+                evidence = row.garment_evidence
+                snapshot = evidence.snapshot if evidence else {}
+                if snapshot.get("measurement_mode") == "SIMULATION":
+                    prefix = "SIMULATED"
+                elif snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED":
+                    prefix = "TEST"
+                else:
+                    prefix = "REAL"
+                status_counts[f"{prefix} {row.overall_status}"] += 1
+            st.caption(f"{total} garments saved · " + " · ".join(
+                f"{label} {status_counts[label]}" for label in (
+                    "REAL PASS", "REAL FAIL", "REAL INCOMPLETE", "TEST PASS", "TEST FAIL", "TEST INCOMPLETE",
+                    "SIMULATED PASS", "SIMULATED FAIL", "SIMULATED INCOMPLETE") if status_counts[label]))
             export_signature = (current.id, current.updated_at.isoformat(), total)
             if st.button("Prepare Session PDF and CSV", disabled=not total):
                 all_records = list(db.scalars(select(Inspection).options(
@@ -431,13 +461,15 @@ def _render_session_controls():
                     .order_by(Inspection.inspection_datetime)))
                 history_buffer = StringIO()
                 writer = csv.writer(history_buffer)
-                writer.writerow(["Inspection ID", "Timestamp", "Status", "Standard", "Version", "Standard provenance", "Dimension",
+                writer.writerow(["Inspection ID", "Timestamp", "Status", "Mode", "Standard", "Version", "Standard provenance", "Dimension",
                                  "Measured (cm)", "Allowed minimum (cm)", "Allowed maximum (cm)", "Reason", "Image"])
                 for row in all_records:
                     snapshot = row.garment_evidence.snapshot["chart"] if row.garment_evidence else {}
                     quick = snapshot.get("standard_mode") == "OPERATOR_DEFINED"
+                    simulated = row.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION" if row.garment_evidence else False
                     common = [row.inspection_number, row.inspection_datetime.isoformat(),
-                              f"TEST {row.overall_status}" if quick else row.overall_status,
+                              f"SIMULATED {row.overall_status}" if simulated else f"TEST {row.overall_status}" if quick else row.overall_status,
+                              "SIMULATION" if simulated else "REAL",
                               snapshot.get("code", ""), snapshot.get("version", ""),
                               "OPERATOR_DEFINED / NOT_MANUFACTURER_APPROVED" if quick else "APPROVED_PRODUCTION_STANDARD"]
                     if row.measurements:
@@ -487,12 +519,17 @@ def _render_session_controls():
                 st.dataframe([{"Inspection ID": row.inspection_number,
                                "Category": row.garment_evidence.category if row.garment_evidence else "—",
                                "Size": row.garment_evidence.declared_size if row.garment_evidence else "—",
-                               "Standard": (f"{row.garment_evidence.snapshot['chart']['code']} · QUICK TEST · NOT MANUFACTURER APPROVED"
+                               "Standard": (f"{row.garment_evidence.snapshot['chart']['code']} · SIMULATED RESULT"
+                                           if row.garment_evidence and row.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION"
+                                           else f"{row.garment_evidence.snapshot['chart']['code']} · QUICK TEST · NOT MANUFACTURER APPROVED"
                                            if row.garment_evidence.snapshot["chart"].get("standard_mode") == "OPERATOR_DEFINED"
                                            else f"{row.garment_evidence.snapshot['chart']['code']} v{row.garment_evidence.snapshot['chart']['version']}"),
-                               "Status": (f"TEST {row.overall_status}"
+                               "Status": (f"SIMULATED {row.overall_status}"
+                                          if row.garment_evidence and row.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION"
+                                          else f"TEST {row.overall_status}"
                                           if row.garment_evidence and row.garment_evidence.snapshot["chart"].get("standard_mode") == "OPERATOR_DEFINED"
                                           else row.overall_status),
+                               "Mode": "SIMULATION" if row.garment_evidence and row.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION" else "REAL",
                                "Timestamp": row.inspection_datetime} for row in records], hide_index=True, use_container_width=True)
                 st.caption("History lists saved inspection records. Processing attempts that were never saved do not receive an inspection ID and are not counted here.")
                 standard_ids = db.scalars(select(GarmentInspectionEvidence.chart_id).join(
@@ -597,7 +634,8 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
         saved = InspectionRepository(session).get(work["saved_id"])
         if saved:
             quick = bool(saved.garment_evidence and saved.garment_evidence.snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED")
-            label = f"TEST {saved.overall_status}" if quick else saved.overall_status
+            simulated = bool(saved.garment_evidence and saved.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION")
+            label = f"SIMULATED {saved.overall_status}" if simulated else f"TEST {saved.overall_status}" if quick else saved.overall_status
             st.success(f"Saved {saved.inspection_number} · {label}")
             try:
                 pdf_path = generate_inspection_pdf(saved)
@@ -690,15 +728,20 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
     st.dataframe([
         {"Measurement": d.dimension_name.replace("_", " ").title(), "Expected": f"{d.target_cm:.2f} cm",
          "Actual": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
+         "Tolerance": f"-{d.lower_tolerance_cm:.2f} / +{d.upper_tolerance_cm:.2f} cm",
          "Difference": f"{d.signed_deviation_cm:+.2f} cm" if d.signed_deviation_cm is not None else "—",
-         "Status": d.status, "Allowed range": f"{d.lower_limit_cm:.2f}–{d.upper_limit_cm:.2f} cm",
+         "Status": d.status if d.actual_cm is not None else "UNAVAILABLE",
+         "Landmark evidence": _landmark_evidence_label(d.dimension_name, proposals, reviews),
          "Reason": evidence[d.dimension_name]["reason"] or d.quality_notes or ""}
         for d in decision.dimensions], hide_index=True, use_container_width=True)
     quick_test = chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED"
-    result_label = f"TEST {decision.overall_status}" if quick_test else decision.overall_status
+    result_label = (f"SIMULATED {decision.overall_status}" if scale.simulated else
+                    f"TEST {decision.overall_status}" if quick_test else decision.overall_status)
     st.write(f"Declared size **{declared.size}** · Inspection **{result_label}**")
     if quick_test:
         st.caption("Operator-defined quick-test standard · Not manufacturer approved · Not for production release.")
+    if scale.simulated:
+        st.caption("SIMULATION ONLY · The entered scale is assumed and this result is not physically verified or production approved.")
     st.write(f"Suggested size **{match.suggested_size or '—'}** · **{match.status}**")
     st.caption(match.reason)
     if match.ranking:
@@ -726,6 +769,21 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
         return
     work["saved_id"] = record.id
     st.rerun()
+
+
+def _landmark_evidence_label(name, proposals, reviews):
+    proposal = proposals.get(name)
+    review = reviews.get(name)
+    if review and review.method == "MANUAL":
+        return "OPERATOR CONFIRMED · MANUAL POINTS"
+    if review and review.method == "AUTO" and proposal:
+        kind = "MODEL DETECTION" if proposal.evidence not in {"CONTOUR", "NAMED_ANCHOR_AND_MASK"} else "GEOMETRIC PROPOSAL"
+        return f"OPERATOR CONFIRMED · {kind}"
+    if review and review.method == "UNAVAILABLE":
+        return "OPERATOR MARKED UNAVAILABLE"
+    if proposal:
+        return "MODEL DETECTION · REVIEW REQUIRED" if proposal.evidence not in {"CONTOUR", "NAMED_ANCHOR_AND_MASK"} else "GEOMETRIC PROPOSAL · REVIEW REQUIRED"
+    return "UNAVAILABLE"
 
 
 def _review_event(work, name, review):

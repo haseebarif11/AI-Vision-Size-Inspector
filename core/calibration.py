@@ -408,6 +408,15 @@ def calibrate_aruco(
             )
         chosen = flat_ids.index(int(marker_id))
     marker_corners = np.asarray(corners[chosen], dtype=np.float32).reshape(4, 2)
+    edges = np.linalg.norm(np.roll(marker_corners, -1, axis=0) - marker_corners, axis=1)
+    if not np.isfinite(edges).all() or float(edges.min()) < 20.0:
+        return _invalid_rectangle("aruco", ["The detected marker is too small for stable calibration (each edge must span at least 20 image pixels). Move closer or use a larger printed marker."],
+                                  marker_corners, float(length), float(length), camera_id, source,
+                                  (int(image.shape[1]), int(image.shape[0])), None)
+    if float(edges.max() / edges.min()) > 8.0:
+        return _invalid_rectangle("aruco", ["The marker is too skewed or distorted for a trustworthy plane transform. Reposition the overhead camera and capture again."],
+                                  marker_corners, float(length), float(length), camera_id, source,
+                                  (int(image.shape[1]), int(image.shape[0])), None)
     profile = calibrate_rectangle(
         marker_corners,
         float(length),
@@ -418,7 +427,8 @@ def calibrate_aruco(
         image_size=(int(image.shape[1]), int(image.shape[0])),
         enforce_image_order=False,
     )
-    profile.notes = f"ArUco {dictionary_name} id {flat_ids[chosen]}, printed size {float(length):.4g} cm."
+    profile.notes = (f"ArUco {dictionary_name} id {flat_ids[chosen]}, printed size {float(length):.4g} cm. "
+                     "Rectification assumes the marker and garment lie on the same flat plane; fabric folds and depth are not corrected.")
     if profile.valid:
         profile.validation_messages.append(profile.notes)
     return profile

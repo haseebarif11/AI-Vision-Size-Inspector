@@ -99,10 +99,12 @@ def inspect_frame(
     warnings: list[str] = []
     if calibration is None:
         warnings.append(f"{UNCALIBRATED_BANNER}: results are in pixels. Add a reference on the same plane before using centimetres.")
-    elif not calibration.perspective_corrected:
+    elif calibration.method == "two_point":
         warnings.append(
             "Two-point calibration does not correct perspective. Use it only when the camera looks straight down onto the same plane as the reference."
         )
+    elif calibration.method == "simulation":
+        warnings.append("SIMULATION SCALE is assumed and does not correct perspective or establish physical size.")
     if not result.measurement_allowed:
         warnings.append(result.message)
     else:

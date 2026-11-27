@@ -1,5 +1,5 @@
 numpy>=1.26,<2.3
-opencv-python-headless>=4.9,<4.13
+opencv-contrib-python-headless>=4.9,<4.13
 Pillow>=10.0,<12
 streamlit>=1.37,<1.46
 streamlit-image-coordinates>=0.1.6,<0.4

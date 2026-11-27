@@ -11,7 +11,8 @@ from core.calibration import calibrate_fixed_table, calibrate_two_point
 from core.garment_charts import (CHART_FIELDS, DIMENSION_FIELDS, EXAMPLE_LABEL, approve_chart,
                                  create_operator_standard, eligible_entries, load_chart,
                                  suggest_size, validate_chart)
-from core.garment_inspection import GarmentScale, ModelReviewEvidence, Review, check_scale, evaluate_garment, save_garment
+from core.garment_inspection import (GarmentScale, ModelReviewEvidence, Review, check_scale,
+                                     evaluate_garment, save_garment, simulated_garment_scale)
 from core.garment_models import ModelBundle, OnnxClassifier, configured_models, load_model_bundle
 from core.garment_protocol import PROTOCOLS
 from core.garment_vision import (CategoryPrediction, InstanceCandidate, NamedLandmark, assemble_model_proposals,
@@ -275,6 +276,63 @@ def test_physical_scale_requires_reference_and_frame(chart_db):
         assert check_scale(session, profile, **dict(args, camera_id="other")).profile is None
         assert check_scale(session, replace(profile, pixels_per_cm=float("inf")), **args).profile is None
         assert check_scale(session, replace(profile, source="size-inspector-print-v1"), **args).profile is None
+
+
+def test_simulation_scale_converts_pixels_but_is_never_physical_calibration(chart_db):
+    from core.garment_vision import measure_path
+
+    scale = simulated_garment_scale(10, (450, 360))
+    assert scale.simulated and scale.pixels_per_cm == 10
+    assert measure_path(((0, 0), (120, 0)), scale.pixels_per_cm) == pytest.approx(12)
+    # A size target is deliberately absent from the scale API: it cannot calibrate itself.
+    assert simulated_garment_scale(10, (450, 360)).pixels_per_cm == scale.pixels_per_cm
+    assert simulated_garment_scale(0, (450, 360)).pixels_per_cm is None
+    with get_db_session(chart_db) as session:
+        assert check_scale(session, scale.profile, frame_size=(450, 360), camera_id=None,
+                           source_type="synthetic", same_frame=True, reference_confirmed=True).pixels_per_cm is None
+
+
+def test_simulated_inspection_keeps_provenance_without_physical_calibration(chart_db, tmp_path, monkeypatch):
+    monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
+    original = scene("SHIRT")
+    result = outline("SHIRT", original)
+    scale = simulated_garment_scale(10, (original.shape[1], original.shape[0]))
+    with get_db_session(chart_db) as session:
+        chart = create_operator_standard(session, category="SHIRT", size="S", common_tolerance=1,
+            dimensions=[{"dimension": "chest_width", "target_cm": 12, "offset_cm": 2.5},
+                        {"dimension": "bottom_hem_width", "target_cm": 12}])
+        declared = eligible_entries(chart)[0]
+        from core.inspection_sessions import start_session
+        inspection_session = start_session(session, chart, name="Simulated garment test")
+        proposals, _ = propose_landmarks(result, "SHIRT", "Front", chart.protocol, scale.pixels_per_cm)
+        assert {"chest_width", "bottom_hem_width"} <= proposals.keys()
+        reviews = {"chest_width": Review("MANUAL", proposals["chest_width"].points, (170, 127)),
+                   "bottom_hem_width": Review("MANUAL", proposals["bottom_hem_width"].points)}
+        record = save_garment(session, chart=chart, declared=declared, original=original, outline=result,
+            view="Front", scale=scale, proposals=proposals, reviews=reviews, flat_confirmed=True,
+            operator="QA", batch="SIM", source="synthetic-shirt.png", camera_id=None,
+            source_type="synthetic", captured_at=None, request_id=uuid4(),
+            inspection_session_id=inspection_session.id)
+        assert record.calibration_id is None
+        assert record.garment_evidence.snapshot["measurement_mode"] == "SIMULATION"
+        assert record.garment_evidence.snapshot["simulated_pixels_per_cm"] == 10
+        assert record.garment_evidence.snapshot["display_status"] == "SIMULATED PASS"
+        record_id = record.id
+    with get_db_session(chart_db) as session:
+        restored = InspectionRepository(session).get(record_id)
+        paragraphs = []
+        original_paragraph = reporting.Paragraph
+        def capture_paragraph(value, *args, **kwargs):
+            paragraphs.append(str(value))
+            return original_paragraph(value, *args, **kwargs)
+        monkeypatch.setattr(reporting, "Paragraph", capture_paragraph)
+        pdf = reporting.generate_inspection_pdf(restored, tmp_path / "simulated.pdf")
+        csv_text = reporting.export_inspections_to_csv([restored])
+        assert pdf.read_bytes().startswith(b"%PDF")
+        assert "SIMULATED PASS" in " ".join(paragraphs)
+        assert "NOT PHYSICALLY VERIFIED" in " ".join(paragraphs)
+        assert "SIMULATED PASS" in csv_text and "SIMULATION" in csv_text
 
 
 def test_garment_fixed_station_requires_verified_matching_source(chart_db):

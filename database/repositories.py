@@ -728,6 +728,7 @@ class InspectionRepository:
         captured_at: datetime | None = None,
         processing_seconds: float | None = None,
         inspection_session_id: int | None = None,
+        allow_operator_defined: bool = False,
     ) -> Inspection:
         """Transactionally record an entire inspection and its measurements."""
         num = inspection_number or self.generate_inspection_number()
@@ -740,7 +741,7 @@ class InspectionRepository:
             raise RepositoryError("Inspection requires an existing variant and specification.", "invalid_reference")
         if spec.product_variant_id != product_variant_id:
             raise RepositoryError("Inspection specification does not belong to the selected variant.", "variant_spec_mismatch")
-        if spec.status != "APPROVED":
+        if spec.status != "APPROVED" and not (allow_operator_defined and spec.status == "OPERATOR_DEFINED"):
             raise RepositoryError("Production inspections require an approved specification.", "specification_not_approved")
         if calibration_id is not None:
             calibration = self.session.get(CalibrationProfileRecord, calibration_id)

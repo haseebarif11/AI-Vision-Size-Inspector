@@ -104,17 +104,21 @@ def generate_inspection_pdf(
 
     # 1. Header
     story.append(Paragraph("AI Vision Measurement & Size Inspection Report", title_style))
-    story.append(
-        Paragraph(
-            f"Inspection Certificate - Generated on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            subtitle_style,
-        )
-    )
+    raw_status = inspection.overall_status
+    simulated = bool(garment and garment.snapshot.get("measurement_mode") == "SIMULATION")
+    quick_test = bool(garment and garment.snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED")
+    subtitle = ("SIMULATED INSPECTION REPORT · NOT PHYSICALLY VERIFIED · NOT FOR PRODUCTION RELEASE"
+                if simulated else "OPERATOR-DEFINED TEST REPORT · NOT MANUFACTURER APPROVED"
+                if quick_test else "Inspection Certificate")
+    story.append(Paragraph(
+        f"{subtitle} - Generated on {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        subtitle_style,
+    ))
     story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#2563eb"), spaceAfter=10))
 
     # 2. Overall Status Badge and Key Info Block
-    status = inspection.overall_status
-    status_bg = "#166534" if status == "PASS" else ("#b91c1c" if status == "FAIL" else "#92400e")
+    status = f"SIMULATED {raw_status}" if simulated else f"TEST {raw_status}" if quick_test else raw_status
+    status_bg = "#166534" if raw_status == "PASS" else ("#b91c1c" if raw_status == "FAIL" else "#92400e")
     score_display = (
         f"{inspection.compliance_score:.1f}%"
         if inspection.compliance_score is not None
@@ -180,7 +184,9 @@ def generate_inspection_pdf(
                      if getattr(inspection, "station_calibration_profile", None) else None),
                     (f"Physical reference: {inspection.station_calibration_profile.physical_verification_status}"
                      if getattr(inspection, "station_calibration_profile", None) else None),
-                    "Uncalibrated" if not inspection.calibration_profile and not getattr(inspection, "station_calibration_profile", None) else None,
+                    (f"SIMULATED SCALE · {garment.snapshot.get('simulated_pixels_per_cm'):g} px/cm · NOT PHYSICALLY VERIFIED"
+                     if simulated and garment.snapshot.get("simulated_pixels_per_cm") else None),
+                    "Uncalibrated" if not simulated and not inspection.calibration_profile and not getattr(inspection, "station_calibration_profile", None) else None,
                 ])),
                 normal_style,
             ),
@@ -208,6 +214,8 @@ def generate_inspection_pdf(
         snapshot = garment.snapshot
         chart = snapshot["chart"]
         story.append(Paragraph("Garment Inspection", section_style))
+        if simulated:
+            story.append(Paragraph("SIMULATION RESULT · NOT PHYSICALLY VERIFIED · NOT FOR PRODUCTION RELEASE", bold_style))
         summary = [
             f"{garment.category} | {snapshot['view']} | Declared size {garment.declared_size} | "
             f"Suggested size {garment.suggested_size or 'Unavailable'} | {garment.match_status}",
@@ -403,12 +411,23 @@ def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes
     doc = SimpleDocTemplate(output, pagesize=letter, leftMargin=36, rightMargin=36,
                             topMargin=36, bottomMargin=36)
     styles = getSampleStyleSheet()
-    counts = {status: sum(row.overall_status == status for row in inspections)
-              for status in ("PASS", "FAIL", "INCOMPLETE")}
+    production_counts = {status: sum(1 for row in inspections if row.overall_status == status and row.garment_evidence
+        and row.garment_evidence.snapshot.get("measurement_mode") != "SIMULATION"
+        and row.garment_evidence.snapshot.get("chart", {}).get("standard_mode") != "OPERATOR_DEFINED")
+        for status in ("PASS", "FAIL", "INCOMPLETE")}
+    test_counts = {status: sum(1 for row in inspections if row.overall_status == status and row.garment_evidence
+        and row.garment_evidence.snapshot.get("measurement_mode") != "SIMULATION"
+        and row.garment_evidence.snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED")
+        for status in ("PASS", "FAIL", "INCOMPLETE")}
+    simulated_counts = {status: sum(1 for row in inspections if row.overall_status == status and row.garment_evidence
+        and row.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION")
+        for status in ("PASS", "FAIL", "INCOMPLETE")}
     story = [Paragraph("Garment Inspection Session", styles["Title"]),
              Paragraph(f"Session: {escape(session_record.session_key)} · {escape(session_record.name or 'Unnamed')}", styles["Normal"]),
              Paragraph(f"Batch: {escape(session_record.batch_number or '-')} · Operator: {escape(session_record.operator_name or '-')}", styles["Normal"]),
-             Paragraph(f"Total: {len(inspections)} · PASS: {counts['PASS']} · FAIL: {counts['FAIL']} · INCOMPLETE: {counts['INCOMPLETE']}", styles["Normal"]),
+             Paragraph(f"Production-standard results — PASS: {production_counts['PASS']} · FAIL: {production_counts['FAIL']} · INCOMPLETE: {production_counts['INCOMPLETE']}", styles["Normal"]),
+             Paragraph(f"Operator test results — PASS: {test_counts['PASS']} · FAIL: {test_counts['FAIL']} · INCOMPLETE: {test_counts['INCOMPLETE']}", styles["Normal"]),
+             Paragraph(f"Simulated results — PASS: {simulated_counts['PASS']} · FAIL: {simulated_counts['FAIL']} · INCOMPLETE: {simulated_counts['INCOMPLETE']} · Simulation is not physically verified.", styles["Normal"]),
              Spacer(1, 12)]
     rows = [["Inspection ID", "Timestamp", "Result", "Standard / provenance", "Version", "Measurements and accepted ranges"]]
     for inspection in inspections:
@@ -421,9 +440,12 @@ def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes
                              + (f" ({escape(measurement.quality_notes)})" if measurement.quality_notes else ""))
         measure_cell = Paragraph("<br/>".join(pom_lines) or "No saved measurement rows", styles["BodyText"])
         quick = chart.get("standard_mode") == "OPERATOR_DEFINED"
-        result = f"TEST {inspection.overall_status}" if quick else inspection.overall_status
         standard = (f"{chart.get('code', '')} · QUICK TEST · NOT MANUFACTURER APPROVED" if quick
                     else str(chart.get("code", "")))
+        is_simulated = bool(evidence and evidence.snapshot.get("measurement_mode") == "SIMULATION")
+        result = f"SIMULATED {inspection.overall_status}" if is_simulated else (f"TEST {inspection.overall_status}" if quick else inspection.overall_status)
+        if is_simulated:
+            standard = f"{standard} · SIMULATION ONLY"
         rows.append([inspection.inspection_number, inspection.inspection_datetime.strftime("%Y-%m-%d %H:%M UTC"),
                      result, standard, str(chart.get("version", "")), measure_cell])
     table = Table(rows, repeatRows=1, colWidths=[90, 92, 55, 110, 38, 155])
@@ -477,6 +499,7 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
             "station_calibration_profile_id",
             "station_calibration_profile_version",
             "calibration_method",
+            "measurement_mode",
         ]
     )
 
@@ -487,7 +510,9 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
             [
                 insp.inspection_number,
                 insp.inspection_datetime.isoformat(),
-                insp.overall_status,
+                (f"SIMULATED {insp.overall_status}" if insp.garment_evidence and insp.garment_evidence.snapshot.get("measurement_mode") == "SIMULATION"
+                 else f"TEST {insp.overall_status}" if insp.garment_evidence and insp.garment_evidence.snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED"
+                 else insp.overall_status),
                 f"{insp.compliance_score:.1f}" if insp.compliance_score is not None else "",
                 insp.product_variant.product.item_code,
                 insp.product_variant.product.product_name,
@@ -514,6 +539,8 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
                 (insp.station_calibration_profile.calibration_data_json and "fixed_table"
                  if getattr(insp, "station_calibration_profile", None) else
                  (insp.calibration_profile.method if insp.calibration_profile else "")),
+                (insp.garment_evidence.snapshot.get("measurement_mode", "REAL")
+                 if insp.garment_evidence else "REAL"),
             ]
         )
 

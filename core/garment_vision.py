@@ -344,6 +344,8 @@ def _shirt_paths(rows, settings, scale):
     neck = _neck_notch(rows, armhole, hem)
     if neck:
         paths["neck_width"] = neck
+        # The shirt body-length POM starts at the left high-shoulder point
+        # beside the neck, not at the neckline centre.
         shoulder_x = neck[0][0]
         column = [y for y, runs in rows.items() if any(left <= shoulder_x <= right for left, right in runs)]
         if column and max(column) > armhole:

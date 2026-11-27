@@ -195,6 +195,21 @@ def test_resolution_mismatch_and_bad_video_and_missing_camera(tmp_path):
     assert empty_frame.value.code == "camera_unavailable"
 
 
+def test_perspective_rectification_restores_known_plane_dimensions():
+    from tests.synthetic_images import perspective_scene
+
+    image, corners, truth = perspective_scene()
+    profile = calibrate_rectangle(corners, truth["width_cm"], truth["height_cm"],
+                                  image_size=(image.shape[1], image.shape[0]))
+    assert profile.valid and profile.perspective_corrected
+    plane = rectify(image, profile)
+    foreground = np.where(plane[:, :, 0] < 100)
+    width_cm = (foreground[1].max() - foreground[1].min()) / profile.pixels_per_cm
+    height_cm = (foreground[0].max() - foreground[0].min()) / profile.pixels_per_cm
+    assert width_cm == pytest.approx(truth["object_length_cm"], abs=0.25)
+    assert height_cm == pytest.approx(truth["object_width_cm"], abs=0.25)
+
+
 def test_video_frame_can_be_selected_without_measuring_it(tmp_path):
     path = tmp_path / "clip.avi"
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (64, 48))
@@ -249,3 +264,15 @@ def test_aruco_marker_sets_a_square_scale_when_the_module_exists():
     assert missing.pixels_per_cm is None
     bad_size = calibrate_aruco(color, 0)
     assert bad_size.valid is False
+
+
+def test_aruco_rejects_small_detected_marker(monkeypatch):
+    from core import calibration
+
+    if not calibration.aruco_available():
+        pytest.skip("This OpenCV build has no ArUco detector")
+    corners = np.array([[[30, 30], [40, 30], [40, 40], [30, 40]]], dtype=np.float32)
+    monkeypatch.setattr(calibration, "_detect_markers", lambda *_: (corners, np.array([[1]], dtype=np.int32)))
+    profile = calibrate_aruco(np.zeros((100, 100, 3), dtype=np.uint8), 4.0, marker_id=1)
+    assert not profile.valid and profile.pixels_per_cm is None
+    assert any("too small" in message for message in profile.validation_messages)
