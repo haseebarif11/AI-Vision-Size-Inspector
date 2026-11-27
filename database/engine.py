@@ -31,6 +31,8 @@ def _set_sqlite_pragma(dbapi_connection, connection_record):
 def get_database_url(db_path: Path | str | None = None) -> str:
     """Return standard SQLite URL for the specified or default file path."""
     if db_path is None:
+        db_path = os.environ.get("GARMENT_DATABASE_URL") or None
+    if db_path is None:
         target = PROJECT_ROOT / DEFAULT_DB_REL_PATH
     elif isinstance(db_path, str) and (db_path.startswith("sqlite:") or db_path == ":memory:"):
         return db_path if db_path.startswith("sqlite:") else f"sqlite:///{db_path}"

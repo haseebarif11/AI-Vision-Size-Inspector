@@ -135,6 +135,39 @@ def chart_payload():
                          "dimensions": [dict(d, target_cm=13) for d in dimensions]}]}
 
 
+@pytest.mark.parametrize(("category", "pom_name", "sizes"), [
+    ("SHIRT", "chest_width", [("S", 44.0), ("M", 50.0), ("L", 56.0)]),
+    ("TROUSER", "flat_waist_width", [("30", 38.0), ("32", 41.0), ("34", 44.0)]),
+])
+def test_create_standard_entry_is_single_size_and_keeps_that_sizes_targets(category, pom_name, sizes):
+    from types import SimpleNamespace
+    from ui.garment import _build_single_size_entry
+
+    entries = []
+    for size, target in sizes:
+        variant = SimpleNamespace(size=size, SKU=f"SKU-{size}")
+        lower, upper = target / 100, target / 50
+        values = {pom_name: (target, lower, upper, True, "direct", None)}
+        entries.append(_build_single_size_entry(variant, values, PROTOCOLS[category]))
+
+    assert [(entry["size"], entry["sku"]) for entry in entries] == [
+        (size, f"SKU-{size}") for size, _ in sizes]
+    assert [entry["dimensions"][0]["target_cm"] for entry in entries] == [target for _, target in sizes]
+    assert [entry["dimensions"][0]["lower_tolerance_cm"] for entry in entries] == [target / 100 for _, target in sizes]
+    assert [entry["dimensions"][0]["upper_tolerance_cm"] for entry in entries] == [target / 50 for _, target in sizes]
+    assert all(len(entry["dimensions"]) == 1 for entry in entries)
+
+
+def test_create_standard_dimension_state_is_separate_by_size_and_version():
+    from ui.garment import _standard_dimension_key
+
+    keys = {
+        _standard_dimension_key(7, variant_id, "QA-SHIRT", version, "chest_width", "target")
+        for variant_id, version in ((1, "01"), (2, "01"), (3, "01"), (1, "02"))
+    }
+    assert len(keys) == 4
+
+
 @pytest.fixture
 def chart_db(tmp_path, monkeypatch):
     monkeypatch.setenv("GARMENT_CHART_ADMIN_TOKEN", "test-only")
@@ -864,6 +897,38 @@ def test_sequential_session_keeps_and_explicitly_switches_version(chart_db):
             finish_session(session, restored)
 
 
+def test_streamlit_explicit_change_standard_updates_only_future_inspections(chart_db, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import database.engine as database_engine
+    from core.inspection_sessions import start_session
+
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", chart_db)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(chart_db))
+    with get_db_session(chart_db) as session:
+        original = approve_chart(session, chart_payload(), approver="QA", credential="test-only",
+                                 manufacturer_review="QA change original")
+        revision_payload = chart_payload()
+        revision_payload["version"] = "02"
+        revised = approve_chart(session, revision_payload, approver="QA", credential="test-only",
+                                manufacturer_review="QA change revised")
+        record = start_session(session, original, name="Change standard UI")
+        ids = record.id, original.id, revised.id
+
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.selectbox(key="garment_resume_id").set_value(ids[0]).run()
+    next(w for w in app.button if w.label == "Resume Session").click().run()
+    assert not app.exception
+    app.button(key="garment_toggle_change_standard").click().run()
+    assert not app.exception
+    app.selectbox(key="garment_new_standard").set_value(ids[2]).run()
+    next(w for w in app.button if w.label == "Apply Standard").click().run()
+    assert not app.exception
+    with get_db_session(chart_db) as session:
+        restored = session.get(InspectionSession, ids[0])
+        assert restored.active_chart_id == ids[2]
+        assert session.get(GarmentChart, ids[1]).version == "01"
+
+
 def test_one_saved_garment_session_can_finish(chart_db):
     from core.inspection_sessions import finish_session, session_summary, start_session
 
@@ -947,6 +1012,7 @@ def test_next_garment_clears_manual_and_image_state_but_keeps_verified_station()
     state = {"garment_session_id": 7, "captured_bgr": object(), "working_bgr": object(),
              "calibration": object(), "manual_measurements": {"chest": object()},
              "manual_two_point_length_cm": 25.0, "manual_two_point_length_confirmed": True,
+             "two_point_points": [(12.0, 25.0), (212.0, 25.0)], "two_point_generation": 4,
              "garment_mark_points_chest": [(1, 2)], "garment_outline_cache": object(),
              "station_id": 4, "station_calibration_profile_id": 9}
     reset_garment_transients(state)
@@ -954,5 +1020,6 @@ def test_next_garment_clears_manual_and_image_state_but_keeps_verified_station()
     assert "manual_measurements" not in state and "garment_mark_points_chest" not in state
     assert state["manual_two_point_length_cm"] == 0.0
     assert state["manual_two_point_length_confirmed"] is False
+    assert state["two_point_points"] == [] and state["two_point_generation"] == 5
     assert state["garment_session_id"] == 7
     assert state["station_id"] == 4 and state["station_calibration_profile_id"] == 9

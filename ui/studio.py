@@ -40,6 +40,9 @@ A4_DIMENSIONS_CM = (29.7, 21.0)
 
 
 def render_studio() -> None:
+    if st.session_state.pop("garment_reset_pending", False):
+        from core.inspection_sessions import reset_garment_transients
+        reset_garment_transients(st.session_state)
     st.title("Measurement studio")
     st.caption("Add a photo to measure an object or the distance between two points.")
     capture, calibrate, measure_tab, review, garment_tab = st.tabs(

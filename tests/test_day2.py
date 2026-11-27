@@ -539,6 +539,12 @@ def test_all_streamlit_navigation_pages_render_without_exceptions(tmp_path, monk
     engine.dispose()
 
 
+def test_database_url_can_be_isolated_for_manual_streamlit_runs(tmp_path, monkeypatch):
+    isolated = tmp_path / "isolated-browser.sqlite3"
+    monkeypatch.setenv("GARMENT_DATABASE_URL", f"sqlite:///{isolated.as_posix()}")
+    assert database_engine.get_database_url() == f"sqlite:///{isolated.as_posix()}"
+
+
 def test_product_variant_and_approved_standard_can_be_created_in_ui(tmp_path, monkeypatch):
     """Exercise actual Streamlit forms with an isolated SQLite database."""
     engine = build_engine(f"sqlite:///{(tmp_path / 'ui-workflow.db').as_posix()}")

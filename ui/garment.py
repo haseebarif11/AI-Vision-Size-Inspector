@@ -40,6 +40,23 @@ OFFSET_REFERENCES = {
 }
 
 
+def _build_single_size_entry(variant, dimension_values, poms):
+    """Build one chart entry from one SKU so size targets cannot be copied implicitly."""
+    dimensions = []
+    for name, (target, lower, upper, required, basis, offset) in dimension_values.items():
+        row = {"dimension": name, "target_cm": target, "lower_tolerance_cm": lower,
+               "upper_tolerance_cm": upper, "unit": "cm", "required": required, "basis": basis}
+        if poms[name].offset:
+            row["offset_cm"] = offset
+        dimensions.append(row)
+    return {"size": variant.size, "sku": variant.SKU, "dimensions": dimensions}
+
+
+def _standard_dimension_key(product_id, variant_id, code, version, dimension, field):
+    scope = hashlib.sha256(repr((product_id, variant_id, code.strip(), version.strip())).encode()).hexdigest()[:12]
+    return f"create_{scope}_{dimension}_{field}"
+
+
 def render_garment_charts():
     _render_create_standard_form()
     st.divider()
@@ -96,7 +113,7 @@ def _render_create_standard_form():
     from database.models import ProductVariant
 
     st.subheader("Create Garment Standard")
-    st.caption("Enter manufacturer supplied targets and tolerances. This form uses the same catalog, validation, administrator credential and manufacturer review checks as chart imports.")
+    st.caption("Each standard created here covers exactly one catalog SKU and size. Enter manufacturer supplied targets and tolerances for that size only; create a separate versioned standard for every other size. No values are copied between sizes.")
     with get_db_session() as session:
         category = st.selectbox("Garment type", list(PROTOCOLS), key="create_standard_category")
         variants = list(session.scalars(select(ProductVariant).join(ProductVariant.product).where(
@@ -107,16 +124,19 @@ def _render_create_standard_form():
             st.info("Create an active catalog product and SKU of this garment type first.")
             return
         options = {variant.id: variant for variant in variants}
+        product_ids = sorted({variant.product_id for variant in variants})
+        product_id = st.selectbox("Product", product_ids,
+                                  format_func=lambda key: f"{options[next(v.id for v in variants if v.product_id == key)].product.product_name} · {options[next(v.id for v in variants if v.product_id == key)].product.item_code}")
+        product_variants = {variant.id: variant for variant in variants if variant.product_id == product_id}
+        selected_id = st.selectbox("SKU and size for this standard", list(product_variants),
+                                   format_func=lambda key: f"{product_variants[key].size} · {product_variants[key].SKU}")
+        poms = PROTOCOLS[category]
+        names = st.multiselect("Points of measurement", list(poms),
+                               format_func=lambda name: name.replace("_", " ").title())
+        c1, c2 = st.columns(2)
+        code = c1.text_input("Standard code", key="create_standard_code")
+        version = c2.text_input("Version", key="create_standard_version")
         with st.form("create_garment_standard_form"):
-            product_ids = sorted({variant.product_id for variant in variants})
-            product_id = st.selectbox("Product", product_ids,
-                                      format_func=lambda key: f"{options[next(v.id for v in variants if v.product_id == key)].product.product_name} · {options[next(v.id for v in variants if v.product_id == key)].product.item_code}")
-            product_variants = {variant.id: variant for variant in variants if variant.product_id == product_id}
-            selected_ids = st.multiselect("Sizes and SKUs in this standard", list(product_variants),
-                                          format_func=lambda key: f"{product_variants[key].size} · {product_variants[key].SKU}")
-            c1, c2 = st.columns(2)
-            code = c1.text_input("Standard code")
-            version = c2.text_input("Version")
             c1, c2, c3 = st.columns(3)
             brand = c1.text_input("Brand")
             manufacturer = c2.text_input("Manufacturer")
@@ -125,44 +145,34 @@ def _render_create_standard_form():
             fit_system = c2.text_input("Fit system")
             fit_type = c3.text_input("Fit")
             effective = st.date_input("Effective date", value=date.today())
-            poms = PROTOCOLS[category]
-            names = st.multiselect("Points of measurement", list(poms),
-                                   format_func=lambda name: name.replace("_", " ").title())
             dimension_values = {}
             for name in names:
                 pom = poms[name]
                 st.markdown(f"**{name.replace('_', ' ').title()}** — {pom.instruction}")
                 columns = st.columns(5)
-                target = columns[0].number_input(f"{name} target (cm)", min_value=0.0, value=0.0, step=0.1, key=f"create_{name}_target")
-                lower = columns[1].number_input(f"{name} lower tolerance (cm)", min_value=0.0, value=0.0, step=0.1, key=f"create_{name}_lower")
-                upper = columns[2].number_input(f"{name} upper tolerance (cm)", min_value=0.0, value=0.0, step=0.1, key=f"create_{name}_upper")
-                required = columns[3].checkbox(f"{name} required", value=True, key=f"create_{name}_required")
+                target = columns[0].number_input(f"{name} target (cm)", min_value=0.0, value=0.0, step=0.1,
+                    key=_standard_dimension_key(product_id, selected_id, code, version, name, "target"))
+                lower = columns[1].number_input(f"{name} lower tolerance (cm)", min_value=0.0, value=0.0, step=0.1,
+                    key=_standard_dimension_key(product_id, selected_id, code, version, name, "lower"))
+                upper = columns[2].number_input(f"{name} upper tolerance (cm)", min_value=0.0, value=0.0, step=0.1,
+                    key=_standard_dimension_key(product_id, selected_id, code, version, name, "upper"))
+                required = columns[3].checkbox(f"{name} required", value=True,
+                    key=_standard_dimension_key(product_id, selected_id, code, version, name, "required"))
                 basis_choices = ["direct", "double_flat"] if pom.double_flat else ["direct"]
-                basis = columns[4].selectbox(f"{name} protocol", basis_choices, key=f"create_{name}_basis")
+                basis = columns[4].selectbox(f"{name} protocol", basis_choices,
+                    key=_standard_dimension_key(product_id, selected_id, code, version, name, "basis"))
                 offset = st.number_input(f"{name} approved offset (cm)", min_value=0.0, value=0.0, step=0.1,
-                                         key=f"create_{name}_offset") if pom.offset else None
+                    key=_standard_dimension_key(product_id, selected_id, code, version, name, "offset")) if pom.offset else None
                 dimension_values[name] = (target, lower, upper, required, basis, offset)
             approver = st.text_input("Administrator name")
             credential = st.text_input("Administrator credential", type="password")
             manufacturer_review = st.text_input("Manufacturer approval reference")
-            confirm = st.checkbox("I verified the manufacturer approved these exact sizes, POMs, targets and tolerances.")
+            confirm = st.checkbox("I verified the manufacturer approved this size, POMs, targets and tolerances.")
             submitted = st.form_submit_button("Validate and Approve Standard")
         if not submitted:
             return
-        if not selected_ids:
-            st.error("Select at least one catalog size and SKU.")
-            return
-        entries = []
-        for variant_id in selected_ids:
-            variant = product_variants[variant_id]
-            dimensions = []
-            for name, (target, lower, upper, required, basis, offset) in dimension_values.items():
-                row = {"dimension": name, "target_cm": target, "lower_tolerance_cm": lower,
-                       "upper_tolerance_cm": upper, "unit": "cm", "required": required, "basis": basis}
-                if poms[name].offset:
-                    row["offset_cm"] = offset
-                dimensions.append(row)
-            entries.append({"size": variant.size, "sku": variant.SKU, "dimensions": dimensions})
+        variant = product_variants[selected_id]
+        entries = [_build_single_size_entry(variant, dimension_values, poms)]
         payload = {"code": code, "version": version, "category": category, "brand": brand,
                    "manufacturer": manufacturer, "customer": customer, "style": style,
                    "fit_system": fit_system, "fit_type": fit_type, "effective_date": effective.isoformat(),
@@ -378,7 +388,7 @@ def _render_session_controls():
             if exports and exports[0] == export_signature:
                 st.download_button("Download Session CSV", exports[1], f"{current.session_key}.csv", "text/csv")
                 st.download_button("Download Session PDF", exports[2], f"{current.session_key}.pdf", "application/pdf")
-            if current.status == "ACTIVE" and st.button("Change Standard", key="garment_change_standard"):
+            if current.status == "ACTIVE" and st.button("Change Standard", key="garment_toggle_change_standard"):
                 state.garment_change_standard = not state.get("garment_change_standard", False)
             if state.get("garment_change_standard"):
                 charts = list(db.scalars(select(GarmentChart).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
@@ -427,11 +437,23 @@ def _render_session_controls():
                                                format_func=lambda key: record_map[key].inspection_number,
                                                key="garment_history_inspection")
                     selected_record = record_map[selected_id]
+                    evidence_snapshot = selected_record.garment_evidence.snapshot
+                    calibration_state = str(evidence_snapshot.get("calibration_verification", ""))
+                    pom_evidence = evidence_snapshot.get("measurements", {})
+                    def history_reason(item):
+                        if item.actual_cm is not None:
+                            return item.quality_notes or ""
+                        if any(token in calibration_state.upper() for token in ("UNCALIBRATED", "NO ELIGIBLE SCALE")):
+                            return "No eligible physical calibration for this image; centimetres are unavailable."
+                        saved_reason = pom_evidence.get(item.dimension_name, {}).get("reason")
+                        if saved_reason and saved_reason != "Review the proposed points or enter them manually.":
+                            return saved_reason
+                        return item.quality_notes or "Required measurement points were unavailable or not reviewed."
                     st.dataframe([{"Dimension": item.dimension_name, "Measured (cm)": item.actual_cm,
                                    "Target (cm)": item.expected_cm,
                                    "Allowed minimum (cm)": item.lower_limit_cm,
                                    "Allowed maximum (cm)": item.upper_limit_cm,
-                                   "Result": item.status, "Reason": item.quality_notes}
+                                   "Result": item.status, "Reason": history_reason(item)}
                                   for item in selected_record.measurements], hide_index=True, use_container_width=True)
                     for label, stored_path in (("Saved garment image", selected_record.original_image_path),
                                                ("Annotated measurement overlay", selected_record.annotated_image_path)):
@@ -451,14 +473,15 @@ def _render_session_controls():
                 state.garment_review = None
                 state.garment_clear_upload = True
                 state.capture_generation = state.get("capture_generation", 0) + 1
-                from core.inspection_sessions import reset_garment_transients
-                reset_garment_transients(state)
+                state.garment_reset_pending = True
                 st.rerun()
             if current.status == "FINISHED" and st.button("Start Another Session", key="garment_new_after_finish"):
                 state.pop("garment_session_id", None)
                 state.pop("garment_active_chart_id", None)
                 state.garment_show_history = False
                 state.garment_review = None
+                state.garment_clear_upload = True
+                state.garment_reset_pending = True
                 st.rerun()
             return
         active_sessions = list(db.scalars(select(InspectionSession).where(InspectionSession.status == "ACTIVE")
@@ -471,8 +494,8 @@ def _render_session_controls():
                 state.garment_session_id = selected
                 state.garment_active_chart_id = choices[selected].active_chart_id
                 state.garment_review = None
-                state.pop("captured_bgr", None)
-                state.pop("garment_outline_cache", None)
+                state.garment_clear_upload = True
+                state.garment_reset_pending = True
                 st.rerun()
         charts = list(db.scalars(select(GarmentChart).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
         charts = [item for item in charts if eligible_entries(item)]
@@ -514,8 +537,7 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
         if st.button("Add Next Garment"):
             st.session_state.garment_clear_upload = True
             st.session_state.capture_generation = st.session_state.get("capture_generation", 0) + 1
-            from core.inspection_sessions import reset_garment_transients
-            reset_garment_transients(st.session_state)
+            st.session_state.garment_reset_pending = True
             st.rerun()
         return
     st.subheader("Review points of measurement")

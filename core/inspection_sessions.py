@@ -27,7 +27,8 @@ def reset_garment_transients(state: MutableMapping) -> None:
     """Clear image/manual state while preserving session and verified station setup."""
     for key in ("captured_bgr", "working_bgr", "garment_outline_cache", "garment_analyzed_frame",
                 "calibration", "manual_measurements", "garment_review", "capture_timestamp",
-                "source_name", "camera_id", "capture_source_type", "calibration_source_type"):
+                "source_name", "camera_id", "capture_source_type", "calibration_source_type",
+                "manual_calibration_frame"):
         state.pop(key, None)
     for key in ("manual_two_point_length_cm", "manual_rectangle_width_cm", "manual_rectangle_height_cm",
                 "manual_grid_spacing_cm", "manual_aruco_size_cm"):
@@ -35,6 +36,11 @@ def reset_garment_transients(state: MutableMapping) -> None:
     state["manual_two_point_length_confirmed"] = False
     state["manual_two_point_exclude_reference"] = True
     state.pop("manual_reference_input_frame", None)
+    # Calibration landmarks and picker widget generations belong to one image.
+    for picker in ("two_point", "rectangle", "station_calibration_corners"):
+        state[f"{picker}_points"] = []
+        state[f"{picker}_last_click"] = None
+        state[f"{picker}_generation"] = int(state.get(f"{picker}_generation", 0)) + 1
     for key in list(state):
         if key.startswith("garment_mark_"):
             state.pop(key, None)
