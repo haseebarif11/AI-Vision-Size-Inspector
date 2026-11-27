@@ -9,7 +9,18 @@ from collections.abc import MutableMapping
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from core.garment_charts import eligible_entries
 from database.models import GarmentChart, Inspection, InspectionSession
+
+
+def _eligible_chart(session: Session, chart: GarmentChart) -> GarmentChart:
+    """Reload and independently verify a selectable, approved production standard."""
+    if chart is None or not chart.id:
+        raise ValueError("Choose an approved standard before starting a session.")
+    persisted = session.get(GarmentChart, chart.id)
+    if persisted is None or not eligible_entries(persisted):
+        raise ValueError("This standard is not currently eligible: it must be effective, active and have approved size entries.")
+    return persisted
 
 
 def reset_garment_transients(state: MutableMapping) -> None:
@@ -30,8 +41,7 @@ def reset_garment_transients(state: MutableMapping) -> None:
 
 
 def start_session(session: Session, chart: GarmentChart, *, name="", batch_number="", operator_name="", notes="") -> InspectionSession:
-    if chart is None or not chart.id:
-        raise ValueError("Choose an approved standard before starting a session.")
+    chart = _eligible_chart(session, chart)
     record = InspectionSession(session_key=f"SES-{uuid4().hex.upper()}", active_chart_id=chart.id,
                               name=name.strip() or None, batch_number=batch_number.strip() or None,
                               operator_name=operator_name.strip() or None, notes=notes.strip() or None)
@@ -49,6 +59,7 @@ def resume_session(session: Session, session_id: int) -> InspectionSession | Non
 def change_standard(session: Session, record: InspectionSession, chart: GarmentChart) -> None:
     if record.status != "ACTIVE":
         raise ValueError("A finished session cannot change its active standard.")
+    chart = _eligible_chart(session, chart)
     if chart.category != record.active_chart.category and record.inspections:
         # Mixed standard versions/categories are allowed, but remain explicit and historized.
         pass

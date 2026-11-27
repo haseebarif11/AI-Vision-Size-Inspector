@@ -659,6 +659,8 @@ def test_approved_sleeves_require_evidence_and_persist_cuff_coordinates(chart_db
     with get_db_session(chart_db) as session:
         chart = approve_chart(session, data, approver="QA", credential="test-only", manufacturer_review="QA-01")
         entries = eligible_entries(chart)
+        from core.inspection_sessions import start_session
+        inspection_session = start_session(session, chart, name="Sleeve review")
         scale = check_scale(session, profile, frame_size=(450, 400), camera_id="sample", source_type="image_upload",
                             same_frame=True, reference_confirmed=True)
         proposals, _ = propose_landmarks(result, "SHIRT", "Front", chart.protocol, scale.pixels_per_cm)
@@ -680,7 +682,8 @@ def test_approved_sleeves_require_evidence_and_persist_cuff_coordinates(chart_db
             session, chart=chart, declared=entries[0], original=original, outline=result,
             view="Front", scale=scale, proposals=proposals, reviews=reviews, flat_confirmed=True,
             operator="QA", batch="REGRESSION", source="synthetic.png", camera_id="sample",
-            source_type="image_upload", captured_at=None, request_id=uuid4())
+            source_type="image_upload", captured_at=None, request_id=uuid4(),
+            inspection_session_id=inspection_session.id)
         record_id = record.id
     init_db(chart_db)
     with get_db_session(chart_db) as session:
@@ -878,6 +881,64 @@ def test_one_saved_garment_session_can_finish(chart_db):
         assert summary["total"] == 1 and summary["INCOMPLETE"] == 1
         finish_session(session, record)
         assert record.status == "FINISHED"
+
+
+def test_session_backend_rejects_future_unapproved_and_entryless_standards(chart_db):
+    from datetime import date, timedelta
+    from core.inspection_sessions import change_standard, start_session
+
+    with get_db_session(chart_db) as session:
+        future_payload = chart_payload()
+        future_payload["code"] = "FUTURE"
+        future_payload["effective_date"] = (date.today() + timedelta(days=1)).isoformat()
+        future = approve_chart(session, future_payload, approver="Tester", credential="test-only",
+                               manufacturer_review="QA future check")
+        with pytest.raises(ValueError, match="not currently eligible"):
+            start_session(session, future)
+
+        valid = approve_chart(session, chart_payload(), approver="Tester", credential="test-only",
+                              manufacturer_review="QA valid check")
+        record = start_session(session, valid)
+        future.effective_date = date.today() - timedelta(days=1)
+        for entry in valid.entries:
+            entry.specification.status = "DRAFT"
+        with pytest.raises(ValueError, match="not currently eligible"):
+            change_standard(session, record, valid)
+        for entry in list(valid.entries):
+            session.delete(entry)
+        session.flush()
+        with pytest.raises(ValueError, match="not currently eligible"):
+            change_standard(session, record, valid)
+
+
+def test_garment_save_requires_active_session_and_matching_pinned_standard(chart_db):
+    from core.inspection_sessions import finish_session, start_session
+
+    with get_db_session(chart_db) as session:
+        chart = approve_chart(session, chart_payload(), approver="Tester", credential="test-only",
+                              manufacturer_review="QA session save")
+        alternate_payload = chart_payload()
+        alternate_payload["version"] = "02"
+        alternate = approve_chart(session, alternate_payload, approver="Tester", credential="test-only",
+                                  manufacturer_review="QA session save v2")
+        active = start_session(session, chart)
+        save_args = {"declared": None, "original": None, "outline": None, "view": "Front",
+                     "scale": None, "proposals": {}, "reviews": {}, "flat_confirmed": True,
+                     "batch": "", "source": "test", "camera_id": None,
+                     "source_type": "image_upload", "captured_at": None, "request_id": uuid4()}
+        with pytest.raises(ValueError, match="session's active standard"):
+            save_garment(session, operator="QA", chart=alternate, inspection_session_id=active.id, **save_args)
+        with pytest.raises(ValueError, match="active inspection session"):
+            save_garment(session, operator="QA", chart=chart, **save_args)
+        entry = eligible_entries(chart)[0]
+        session.add(Inspection(inspection_number="GAR-FINISH-GATE", inspection_session_id=active.id,
+                               product_variant_id=entry.specification.product_variant_id,
+                               specification_id=entry.specification_id, operator_name="QA",
+                               overall_status="INCOMPLETE"))
+        session.flush()
+        finish_session(session, active)
+        with pytest.raises(ValueError, match="active session"):
+            save_garment(session, operator="QA", chart=chart, inspection_session_id=active.id, **save_args)
 
 
 def test_next_garment_clears_manual_and_image_state_but_keeps_verified_station():

@@ -289,12 +289,23 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
                  inspection_session_id=None):
     if not operator.strip():
         raise ValueError("Enter the inspection operator.")
+    # A saved garment must belong to a durable active session and its pinned standard.
+    if inspection_session_id is None:
+        raise ValueError("Start or resume an active inspection session before saving a garment.")
+    from database.models import InspectionSession
+    active = session.get(InspectionSession, inspection_session_id)
+    if active is None or active.status != "ACTIVE":
+        raise ValueError("Garment inspections can only be saved to an active session.")
+    if active.active_chart_id != getattr(chart, "id", None):
+        raise ValueError("The selected standard does not match this session's active standard.")
     number = f"GAR-{request_id.hex.upper()}"
     repo = InspectionRepository(session)
     existing = repo.get_by_number(number)
     if existing is not None:
         return existing
     entries = eligible_entries(chart)
+    if not entries or not any(item.id == declared.id for item in entries):
+        raise ValueError("The selected standard or size entry is no longer eligible.")
     decision, match, poms = evaluate_garment(chart, declared, outline, view, scale, proposals, reviews,
                                             flat_confirmed=flat_confirmed, entries=entries, model_review=model_review)
     reasons = [*decision.failure_reasons, *decision.incomplete_reasons]

@@ -18,7 +18,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from core.errors import VisionError
-from core.garment_charts import EXAMPLE_LABEL, approve_chart, catalog_variants, eligible_entries, load_chart
+from config.settings import PROJECT_ROOT
+from core.garment_charts import EXAMPLE_LABEL, approve_chart, catalog_variants, eligible_entries, load_chart, validate_chart
 from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
                                      proposal_review_issue, save_garment)
 from core.garment_models import configured_models
@@ -40,6 +41,8 @@ OFFSET_REFERENCES = {
 
 
 def render_garment_charts():
+    _render_create_standard_form()
+    st.divider()
     st.subheader("Approve a garment size chart")
     st.caption("Create the product and every size SKU in Product Catalog first. Review the imported chart before approving a new version.")
     upload = st.file_uploader("Size chart CSV or JSON", type=["csv", "json"], key="garment_chart_upload")
@@ -85,6 +88,99 @@ def render_garment_charts():
             st.error(str(exc))
         else:
             st.success(f"Approved chart #{chart_id} · {payload['code']} v{payload['version']}.")
+
+
+def _render_create_standard_form():
+    """Build a normal production chart payload and pass it through the same approval service."""
+    from datetime import date
+    from database.models import ProductVariant
+
+    st.subheader("Create Garment Standard")
+    st.caption("Enter manufacturer supplied targets and tolerances. This form uses the same catalog, validation, administrator credential and manufacturer review checks as chart imports.")
+    with get_db_session() as session:
+        category = st.selectbox("Garment type", list(PROTOCOLS), key="create_standard_category")
+        variants = list(session.scalars(select(ProductVariant).join(ProductVariant.product).where(
+            ProductVariant.active.is_(True), ProductVariant.product.has(active=True))))
+        variants = [variant for variant in variants
+                    if variant.product.category.strip().upper() in {category, "GARMENT", "SPORTSWEAR"}]
+        if not variants:
+            st.info("Create an active catalog product and SKU of this garment type first.")
+            return
+        options = {variant.id: variant for variant in variants}
+        with st.form("create_garment_standard_form"):
+            product_ids = sorted({variant.product_id for variant in variants})
+            product_id = st.selectbox("Product", product_ids,
+                                      format_func=lambda key: f"{options[next(v.id for v in variants if v.product_id == key)].product.product_name} · {options[next(v.id for v in variants if v.product_id == key)].product.item_code}")
+            product_variants = {variant.id: variant for variant in variants if variant.product_id == product_id}
+            selected_ids = st.multiselect("Sizes and SKUs in this standard", list(product_variants),
+                                          format_func=lambda key: f"{product_variants[key].size} · {product_variants[key].SKU}")
+            c1, c2 = st.columns(2)
+            code = c1.text_input("Standard code")
+            version = c2.text_input("Version")
+            c1, c2, c3 = st.columns(3)
+            brand = c1.text_input("Brand")
+            manufacturer = c2.text_input("Manufacturer")
+            customer = c3.text_input("Customer")
+            style = c1.text_input("Style")
+            fit_system = c2.text_input("Fit system")
+            fit_type = c3.text_input("Fit")
+            effective = st.date_input("Effective date", value=date.today())
+            poms = PROTOCOLS[category]
+            names = st.multiselect("Points of measurement", list(poms),
+                                   format_func=lambda name: name.replace("_", " ").title())
+            dimension_values = {}
+            for name in names:
+                pom = poms[name]
+                st.markdown(f"**{name.replace('_', ' ').title()}** — {pom.instruction}")
+                columns = st.columns(5)
+                target = columns[0].number_input(f"{name} target (cm)", min_value=0.0, value=0.0, step=0.1, key=f"create_{name}_target")
+                lower = columns[1].number_input(f"{name} lower tolerance (cm)", min_value=0.0, value=0.0, step=0.1, key=f"create_{name}_lower")
+                upper = columns[2].number_input(f"{name} upper tolerance (cm)", min_value=0.0, value=0.0, step=0.1, key=f"create_{name}_upper")
+                required = columns[3].checkbox(f"{name} required", value=True, key=f"create_{name}_required")
+                basis_choices = ["direct", "double_flat"] if pom.double_flat else ["direct"]
+                basis = columns[4].selectbox(f"{name} protocol", basis_choices, key=f"create_{name}_basis")
+                offset = st.number_input(f"{name} approved offset (cm)", min_value=0.0, value=0.0, step=0.1,
+                                         key=f"create_{name}_offset") if pom.offset else None
+                dimension_values[name] = (target, lower, upper, required, basis, offset)
+            approver = st.text_input("Administrator name")
+            credential = st.text_input("Administrator credential", type="password")
+            manufacturer_review = st.text_input("Manufacturer approval reference")
+            confirm = st.checkbox("I verified the manufacturer approved these exact sizes, POMs, targets and tolerances.")
+            submitted = st.form_submit_button("Validate and Approve Standard")
+        if not submitted:
+            return
+        if not selected_ids:
+            st.error("Select at least one catalog size and SKU.")
+            return
+        entries = []
+        for variant_id in selected_ids:
+            variant = product_variants[variant_id]
+            dimensions = []
+            for name, (target, lower, upper, required, basis, offset) in dimension_values.items():
+                row = {"dimension": name, "target_cm": target, "lower_tolerance_cm": lower,
+                       "upper_tolerance_cm": upper, "unit": "cm", "required": required, "basis": basis}
+                if poms[name].offset:
+                    row["offset_cm"] = offset
+                dimensions.append(row)
+            entries.append({"size": variant.size, "sku": variant.SKU, "dimensions": dimensions})
+        payload = {"code": code, "version": version, "category": category, "brand": brand,
+                   "manufacturer": manufacturer, "customer": customer, "style": style,
+                   "fit_system": fit_system, "fit_type": fit_type, "effective_date": effective.isoformat(),
+                   "protocol_version": "flat-garment-v1", "entries": entries}
+        if not confirm:
+            st.error("Confirm the manufacturer review before approval.")
+            return
+        try:
+            payload = validate_chart(payload)
+            chart = approve_chart(session, payload, approver=approver, credential=credential,
+                                  manufacturer_review=manufacturer_review)
+            st.success(f"Approved chart #{chart.id} · {payload['code']} v{payload['version']}.")
+        except IntegrityError:
+            session.rollback()
+            st.error("This chart version or linked specification already exists. Use a new version.")
+        except (ValueError, RepositoryError) as exc:
+            session.rollback()
+            st.error(str(exc))
 
 
 def render_garment_inspection(image, identity, params, *, mask_detector=None, landmark_detector=None):
@@ -315,8 +411,11 @@ def _render_session_controls():
                 ).where(Inspection.inspection_session_id == current.id)
                     .order_by(Inspection.inspection_datetime).offset(page * page_size).limit(page_size)))
                 st.dataframe([{"Inspection ID": row.inspection_number, "Status": row.overall_status,
+                               "Category": row.garment_evidence.category if row.garment_evidence else "—",
+                               "Size": row.garment_evidence.declared_size if row.garment_evidence else "—",
                                "Standard": f"{row.garment_evidence.snapshot['chart']['code']} v{row.garment_evidence.snapshot['chart']['version']}",
                                "Timestamp": row.inspection_datetime} for row in records], hide_index=True, use_container_width=True)
+                st.caption("History lists saved inspection records. Processing attempts that were never saved do not receive an inspection ID and are not counted here.")
                 standard_ids = db.scalars(select(GarmentInspectionEvidence.chart_id).join(
                     Inspection, Inspection.id == GarmentInspectionEvidence.inspection_id).where(
                         Inspection.inspection_session_id == current.id).distinct())
@@ -329,10 +428,23 @@ def _render_session_controls():
                                                key="garment_history_inspection")
                     selected_record = record_map[selected_id]
                     st.dataframe([{"Dimension": item.dimension_name, "Measured (cm)": item.actual_cm,
+                                   "Target (cm)": item.expected_cm,
                                    "Allowed minimum (cm)": item.lower_limit_cm,
                                    "Allowed maximum (cm)": item.upper_limit_cm,
                                    "Result": item.status, "Reason": item.quality_notes}
                                   for item in selected_record.measurements], hide_index=True, use_container_width=True)
+                    for label, stored_path in (("Saved garment image", selected_record.original_image_path),
+                                               ("Annotated measurement overlay", selected_record.annotated_image_path)):
+                        if stored_path:
+                            image_path = PROJECT_ROOT / stored_path
+                            if image_path.is_file():
+                                st.image(str(image_path), caption=label, use_container_width=True)
+                    try:
+                        pdf_path = generate_inspection_pdf(selected_record)
+                        st.download_button("Download Individual Inspection PDF", pdf_path.read_bytes(),
+                                           f"{selected_record.inspection_number}.pdf", "application/pdf")
+                    except (OSError, ValueError, LayoutError) as exc:
+                        st.warning(f"Saved inspection PDF is unavailable: {exc}")
             if current.status == "ACTIVE" and st.button("Finish Session", key="garment_finish_session", disabled=not total):
                 from core.inspection_sessions import finish_session
                 finish_session(db, current)
