@@ -225,7 +225,9 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     if mode == "SIMULATION":
         st.warning("SIMULATION MODE · Entered pixel scale is assumed. Results cannot be physically verified or used for production release.")
         simulated_ppc = st.number_input("Simulated pixels per centimetre", min_value=0.0, value=0.0,
-                                        step=0.1, key=f"garment_simulated_ppc_{image_key}")
+                                        step=0.1,
+                                        help="Enter an explicit scale for a simulated demonstration only. Use a real reference measurement in Calibrate for physical centimetre results.",
+                                        key=f"garment_simulated_ppc_{image_key}")
         scale = simulated_garment_scale(simulated_ppc, (identity[-2], identity[-1]), timestamp=str(identity[2]))
         profile = scale.profile
     else:
@@ -264,6 +266,13 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                 return
             if scale.pixels_per_cm is None:
                 st.caption(f"{scale.status} · No eligible pixels/cm scale · {scale.reason}")
+                if mode == "REAL MEASUREMENT":
+                    st.info(
+                        "No known-length reference is calibrated for this image. Confirm the measurement endpoints "
+                        "to see their pixel distance; centimetres and PASS/FAIL remain unavailable until you "
+                        "calibrate this same image with a physically measured reference. For a demo only, choose "
+                        "SIMULATION and enter an explicit pixels/cm factor; the result will be labeled simulated."
+                    )
             else:
                 unit = "simulated px/cm" if scale.simulated else "px/cm"
                 source_label = scale.profile.source if scale.profile else "unknown source"
