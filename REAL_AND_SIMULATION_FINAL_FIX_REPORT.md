@@ -1,4 +1,63 @@
-# Real and Simulation Measurement Fix Report
+# AI Vision Size Inspector — Upgrade 8 Final Environment and Browser Verification
+
+Date: 2026-11-28
+Status: **PARTIALLY VERIFIED — live browser measurement workflows remain outstanding**
+
+## Environment and tests
+
+The complete suite was run in the already established isolated environment (reused because the additional clean-venv install stalled downloading the OpenCV wheel):
+
+- Python executable: `.codex-test-venv\Scripts\python.exe`
+- Python 3.13.17; `cv2` 4.12.0 with ArUco; Streamlit 1.45.1; SQLAlchemy 2.0.58; NumPy 2.2.6; pytest 8.4.2; Pillow 11.3.0; Plotly 5.24.1; ReportLab 4.5.1; Requests 2.34.2; python-dotenv 1.2.4; streamlit-image-coordinates 0.3.1.
+- Imports for the above packages succeeded. `pip check` reported no broken requirements; all 11 direct packages in `requirements.txt` are installed.
+- Full regression command: `.codex-test-venv\Scripts\python.exe -m pytest -q -rs`
+- Result: **173 passed, 1 skipped, 0 failed**. The only skip is `test_real_onnx_runtime_executes_local_synthetic_graphs`: `onnxruntime` is not installed and is not a declared direct requirement.
+- Focused command covering quick standards, simulation, real-mode review, sequential reset state and calibration isolation: **10 passed**. The quick-standard test's Shirt and TROUSER cases: **2 passed**.
+
+## Root cause and code state
+
+The Upgrade 8 checkout's `test_quick_test_standards_are_one_size_and_never_copy_targets` no longer constructs TROUSER `hip_width` without metadata: its TROUSER case selects `flat_waist_width`, whose protocol has no offset requirement. The helper for the second POM also explicitly filters out offset-required POMs. Both parametrized cases pass. Backend checks still require a positive explicit offset for offset POMs; the related protocol test continues to reject zero and accept a positive chest offset. **No measurement algorithm or backend validation was changed during this verification.**
+
+## Streamlit startup and browser evidence
+
+- Entry point: `app.py`.
+- Server command used the working interpreter with `GARMENT_DATABASE_URL` pointed at `data/upgrade8_acceptance.sqlite3`, a test-only database; Streamlit bound `127.0.0.1:8768`.
+- Startup log: “You can now view your Streamlit app in your browser. URL: http://127.0.0.1:8768”. No stderr startup exception was recorded. The Python server process stayed alive during verification.
+- Health check: `GET http://127.0.0.1:8768/_stcore/health` returned **200 `ok`**.
+- The browser opened `http://127.0.0.1:8768/` and displayed the Measurement Studio. Through the live page, a Shirt M quick-test standard was created: Body Length 70 cm, Chest Width 52 cm, tolerance ±1 cm, positive 2.5 cm chest offset. The application created chart **ID 1** (`QT-D4C62CA6864C`) and active session **ID 1** (`SES-CFFAF3C9B5654B5C88B47F7C78285C8E`) in the isolated database.
+- The browser upload chooser did not complete loading a local fixture from the Windows workspace; the page remained on Capture without an image. Consequently the live session has **zero inspections**, zero measurement rows and zero garment evidence rows. No inspection IDs exist. The browser run did not reach a saved measurement, history result, PDF, CSV, PASS, FAIL or INCOMPLETE result. The server URL was accessible; local fixture selection was the workflow blocker.
+- No screenshot artifact was saved. The visible browser and app controls were inspected, but that is not evidence of the measurement workflow.
+
+## Deterministic fixtures and automated UI evidence
+
+Local, synthetic fixtures are preserved at `tests/fixtures/upgrade8_shirt_pass.png` and `tests/fixtures/upgrade8_shirt_fail.png`; browser upload was not completed. Their design geometry is respectively 1,400 px and 1,500 px body path and 1,040 px chest path. At the fixed 20 px/cm simulation factor these correspond to 70/52 cm (within the entered targets) and 75/52 cm (body outside tolerance); the factor is not adjusted to force a result.
+
+Passing Streamlit `AppTest` cases exercise the real Streamlit script, controls and persistence with deterministic synthetic masks/coordinates:
+
+- Simulation: 20 px/cm; body 1,400 px → 70 cm and chest 1,040 px → 52 cm → SIMULATED PASS. Body 1,500 px → 75 cm → SIMULATED FAIL. Missing required body points → SIMULATED INCOMPLETE. Pixel and centimetre columns, proposed body endpoint confirmation, chest manual points with a positive offset reference, save/reopen and SQLite evidence are asserted.
+- The quick-test chart contains only the explicitly selected Size M entry. Its AppTest still reaches PASS/FAIL based on that selected standard, demonstrating size suggestion is not a gate. The UI describes the suggestion as informational only.
+- Real-mode software test: the test profile is constructed from a synthetic 200 px reference and declared 10 cm, yielding exactly 20 px/cm. Reviewed paths convert to 70/52 cm PASS; 75/52 cm FAIL; zero reference length yields INCOMPLETE with no invented centimetres. This is a synthetic scale check, not physical calibration.
+- In Real Measurement mode against an operator-defined quick-test standard, current status wording is `TEST PASS` / `TEST FAIL` / `TEST INCOMPLETE`; simulation adds the `SIMULATED` prefix. This live wording was not observed in the browser. If the required product wording is specifically `REAL TEST PASS` / `REAL TEST FAIL`, that wording still needs a product decision/change and browser verification.
+- Sequential state: Streamlit `AppTest` verifies Add Next's reset/render path preserves the selected standard/mode and clears reviewed landmarks. Separate upload-isolation AppTests assert that prior image calibration/manual points do not carry forward.
+- Existing suite covers real UI manual known-length confirmation, synthetic ArUco detection, geometrically known perspective correction, SQLite persistence and PDF/CSV generation. These automated tests do not provide browser evidence for sequential report downloads.
+
+## Reproducible remaining manual browser workflow
+
+The following steps are needed to complete end-to-end verification in a browser that can select files from the Windows workspace:
+
+1. Start `app.py` with `.codex-test-venv\Scripts\python.exe` and a fresh isolated `GARMENT_DATABASE_URL`; confirm `/_stcore/health` returns 200. Do not use or reset the operational database.
+2. In the garment tab, create the Shirt M quick-test standard (body 70 cm, chest 52 cm, ±1 cm, chest offset 2.5 cm). Upload `tests/fixtures/upgrade8_shirt_pass.png`, choose SIMULATION and enter 20 px/cm. Confirm or manually mark the body endpoints. For chest, mark the lower-armhole reference and endpoints at the positive 2.5 cm offset (50 px at this scale). Verify displayed pixel and cm values and SIMULATED PASS; save.
+3. Click Add Next Garment. Upload `tests/fixtures/upgrade8_shirt_fail.png`; confirm Size M persists and points and scale evidence reset. Re-enter 20 px/cm, review both endpoints and save the 75 cm body / 52 cm chest SIMULATED FAIL. On a separate capture mark one required POM unavailable and verify SIMULATED INCOMPLETE. Do not change scale to obtain a desired result.
+4. Reopen session history. Record both inspection IDs, verify their SQLite measurement/evidence rows, download/open the PDFs and session CSV, and reconcile their values with history.
+5. For the real-mode software path, calibrate to a deterministic 200 px / 10 cm reference (20 px/cm) and confirm both POMs. Verify the currently displayed `TEST PASS`, `TEST FAIL`, and `TEST INCOMPLETE` results, including the 1,500 px fixture and missing/invalid scale. Verify no simulated scale carries over. Label this a synthetic software test. Physical accuracy remains unverified until independently measured garments and a physical reference are used.
+
+## Signoff
+
+**PARTIALLY VERIFIED.** The environment, full regression suite, isolated test database, live server startup/health, live browser reachability, quick-standard creation and the automated Streamlit `AppTest` workflows passed. The end-to-end browser image selection, manual endpoint interactions, saved browser inspections, sequential two-shirt session, browser history, PDF/CSV download reconciliation, and physical calibration were not completed. The operator must complete steps above before calling the project fully end-to-end verified. No industrial or physical accuracy claim is made.
+
+---
+
+# Upgrade 7 historical report
 
 Date: 2026-11-28
 Scope: AI Vision Size Inspector — Garment Upgrade (7)
