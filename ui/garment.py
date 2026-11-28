@@ -216,8 +216,11 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     source_type = state.get("capture_source_type") or "unknown"
     physical_profile = state.get("calibration")
     image_key = hashlib.sha256(repr(identity).encode()).hexdigest()
-    mode = st.radio("Measurement mode", ["REAL MEASUREMENT", "SIMULATION"], horizontal=True,
-                    key=f"garment_measurement_mode_{image_key}")
+    saved_mode = state.get("garment_measurement_mode_value", "REAL MEASUREMENT")
+    mode = st.radio("Measurement mode", ["REAL MEASUREMENT", "SIMULATION"],
+                    index=1 if saved_mode == "SIMULATION" else 0, horizontal=True,
+                    key="garment_measurement_mode")
+    state.garment_measurement_mode_value = mode
     simulated_ppc = None
     if mode == "SIMULATION":
         st.warning("SIMULATION MODE · Entered pixel scale is assumed. Results cannot be physically verified or used for production release.")
@@ -259,7 +262,12 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
             elif scale.pixels_per_cm is None:
                 st.error(scale.reason)
                 return
-            st.caption(f"{scale.status} · {scale.reason}")
+            if scale.pixels_per_cm is None:
+                st.caption(f"{scale.status} · No eligible pixels/cm scale · {scale.reason}")
+            else:
+                unit = "simulated px/cm" if scale.simulated else "px/cm"
+                source_label = scale.profile.source if scale.profile else "unknown source"
+                st.caption(f"{scale.status} · Source {source_label} · {scale.pixels_per_cm:.4g} {unit} · {scale.reason}")
             inspection_key = (frame_key, scale.status, repr(params), models.revision, *(getattr(provider, "version", None) for provider in (
                 mask_detector, landmark_detector, models.instances, models.classifier, models.landmarks)))
             cached = state.get("garment_outline_cache")
@@ -731,17 +739,20 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
                           for key, item in work["named"].items()], hide_index=True, use_container_width=True)
     st.dataframe([
         {"Measurement": d.dimension_name.replace("_", " ").title(), "Expected": f"{d.target_cm:.2f} cm",
+         "Pixels": (f"{evidence[d.dimension_name]['actual_px']:.1f} px"
+                    if evidence[d.dimension_name]["actual_px"] is not None else "Unavailable"),
          "Actual": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
          "Tolerance": f"-{d.lower_tolerance_cm:.2f} / +{d.upper_tolerance_cm:.2f} cm",
          "Difference": f"{d.signed_deviation_cm:+.2f} cm" if d.signed_deviation_cm is not None else "—",
          "Status": d.status if d.actual_cm is not None else "UNAVAILABLE",
          "Landmark evidence": _landmark_evidence_label(d.dimension_name, proposals, reviews),
-         "Reason": evidence[d.dimension_name]["reason"] or d.quality_notes or ""}
+         "Reason / next step": evidence[d.dimension_name]["reason"] or d.quality_notes or ""}
         for d in decision.dimensions], hide_index=True, use_container_width=True)
     quick_test = chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED"
     result_label = (f"SIMULATED {decision.overall_status}" if scale.simulated else
                     f"TEST {decision.overall_status}" if quick_test else decision.overall_status)
     st.write(f"Declared size **{declared.size}** · Inspection **{result_label}**")
+    st.caption("QC compares these measurements with the selected declared-size standard. Size suggestion is informational only.")
     if quick_test:
         st.caption("Operator-defined quick-test standard · Not manufacturer approved · Not for production release.")
     if scale.simulated:

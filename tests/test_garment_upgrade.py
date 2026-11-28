@@ -666,6 +666,278 @@ def test_garment_studio_preview_and_save(chart_db, tmp_path, monkeypatch):
     assert any("Garment protocol" in item.label for item in app.expander)
 
 
+@pytest.mark.parametrize(("body_px", "missing_body", "expected"), [
+    (1400, False, "SIMULATED PASS"),
+    (1500, False, "SIMULATED FAIL"),
+    (0, True, "SIMULATED INCOMPLETE"),
+])
+def test_streamlit_simulation_review_save_and_reopen(chart_db, tmp_path, monkeypatch,
+                                                      body_px, missing_body, expected):
+    """Exercise the real Streamlit review widgets with deterministic garment geometry."""
+    from streamlit.testing.v1 import AppTest
+    import database.engine as database_engine
+    import ui.garment as garment_ui
+    from core.garment_vision import Outline, Proposal
+    from core.inspection_sessions import start_session
+
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", chart_db)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(chart_db))
+    monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
+
+    height, width = 1600, 1400
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    mask = np.full((height, width), 255, dtype=np.uint8)
+    result_outline = Outline(image.copy(), mask, category="SHIRT", version="streamlit-fixture")
+    body = ((500.0, 50.0), (500.0, 1450.0 if body_px == 1400 else 1550.0))
+    chest = ((180.0, 300.0), (1220.0, 300.0))
+    proposals = {
+        "body_length": Proposal(() if missing_body else body, evidence="CONTOUR"),
+        "chest_width": Proposal(chest, evidence="CONTOUR"),
+    }
+    monkeypatch.setattr(garment_ui, "configured_models", lambda: ModelBundle(status="DISABLED"))
+    monkeypatch.setattr(garment_ui, "detect_outline", lambda *args, **kwargs: result_outline)
+    monkeypatch.setattr(garment_ui, "propose_landmarks", lambda *args, **kwargs: (proposals, []))
+
+    with get_db_session(chart_db) as session:
+        chart = create_operator_standard(session, category="SHIRT", size="M", common_tolerance=1.0,
+            dimensions=[{"dimension": "body_length", "target_cm": 70.0},
+                        {"dimension": "chest_width", "target_cm": 52.0, "offset_cm": 2.5}])
+        inspection_session = start_session(session, chart, name="Upgrade 7 simulated acceptance")
+        chart_id, inspection_session_id = chart.id, inspection_session.id
+
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.session_state["captured_bgr"] = image
+    app.session_state["source_name"] = "upgrade7-shirt.png"
+    app.session_state["camera_id"] = "synthetic-upload-1"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["capture_source_type"] = "synthetic"
+    app.session_state["garment_session_id"] = inspection_session_id
+    app.session_state["garment_active_chart_id"] = chart_id
+    app = app.run(timeout=60)
+    next(widget for widget in app.radio if widget.label == "Measurement mode").set_value("SIMULATION").run(timeout=60)
+    next(widget for widget in app.number_input if widget.label == "Simulated pixels per centimetre").set_value(20.0).run(timeout=60)
+    app.button(key="garment_analyze").click().run(timeout=60)
+    next(widget for widget in app.checkbox if "fully visible garment" in widget.label).check().run(timeout=60)
+    assert not app.exception
+
+    if not missing_body:
+        app.selectbox(key="garment_mark_focus").set_value("body_length").run(timeout=60)
+        app.checkbox(key="garment_mark_verify_body_length").check().run(timeout=60)
+        app.button(key="garment_mark_verify_apply_body_length").click().run(timeout=60)
+
+    app.selectbox(key="garment_mark_focus").set_value("chest_width").run(timeout=60)
+    app.checkbox(key="garment_mark_manual_chest_width").check().run(timeout=60)
+    app.session_state["garment_mark_points_chest_width_points"] = [(500.0, 250.0), *chest]
+    app.run(timeout=60)
+    app.button(key="garment_mark_apply_chest_width").click().run(timeout=60)
+    assert not app.exception
+
+    table = next(frame.value for frame in app.dataframe if {"Measurement", "Pixels", "Actual"} <= set(frame.value.columns))
+    rows = table.set_index("Measurement")
+    assert "20 simulated px/cm" in " ".join(item.value for item in app.caption)
+    assert rows.loc["Chest Width", "Pixels"] == "1040.0 px"
+    assert rows.loc["Chest Width", "Actual"] == "52.00 cm"
+    assert rows.loc["Chest Width", "Status"] == "PASS"
+    assert any(expected in str(item.value) for item in app.markdown)
+    if missing_body:
+        assert rows.loc["Body Length", "Pixels"] == "Unavailable"
+        assert rows.loc["Body Length", "Actual"] == "Unavailable"
+        assert "Review the proposed points or enter them manually" in rows.loc["Body Length", "Reason / next step"]
+    else:
+        expected_body_px = float(body_px)
+        expected_body_cm = expected_body_px / 20
+        assert rows.loc["Body Length", "Pixels"] == f"{expected_body_px:.1f} px"
+        assert rows.loc["Body Length", "Actual"] == f"{expected_body_cm:.2f} cm"
+        assert rows.loc["Body Length", "Status"] == ("PASS" if body_px == 1400 else "FAIL")
+
+    if expected == "SIMULATED PASS":
+        next(widget for widget in app.button if widget.label == "Review and Save").click().run(timeout=60)
+        assert not app.exception
+        with get_db_session(chart_db) as session:
+            records, _ = InspectionRepository(session).list()
+            saved = records[0]
+            record_id = saved.id
+            assert saved.overall_status == "PASS"
+            assert saved.garment_evidence.snapshot["measurement_mode"] == "SIMULATION"
+            assert saved.garment_evidence.snapshot["display_status"] == "SIMULATED PASS"
+            measures = saved.garment_evidence.snapshot["measurements"]
+            assert measures["body_length"]["actual_px"] == pytest.approx(1400)
+            assert measures["body_length"]["actual_cm"] == pytest.approx(70)
+            assert measures["chest_width"]["actual_px"] == pytest.approx(1040)
+            assert measures["chest_width"]["actual_cm"] == pytest.approx(52)
+
+        reopened = AppTest.from_file("app.py").run(timeout=60)
+        reopened.selectbox(key="garment_resume_id").set_value(inspection_session_id).run(timeout=60)
+        next(widget for widget in reopened.button if widget.label == "Resume Session").click().run(timeout=60)
+        assert not reopened.exception
+        reopened.button(key="garment_session_history").click().run(timeout=60)
+        assert not reopened.exception
+        assert any("SIMULATED PASS" in str(frame.value.to_dict()) for frame in reopened.dataframe)
+        with get_db_session(chart_db) as session:
+            restored = InspectionRepository(session).get(record_id)
+            csv_text = reporting.export_inspections_to_csv([restored])
+            assert "SIMULATED PASS" in csv_text
+            assert restored.garment_evidence.snapshot["measurement_mode"] == "SIMULATION"
+
+
+@pytest.mark.parametrize(("body_px", "reference_cm", "expected"), [
+    (1400, 10.0, "PASS"),
+    (1500, 10.0, "FAIL"),
+    (1400, 0.0, "INCOMPLETE"),
+])
+def test_streamlit_real_measurement_calibration_and_landmark_review(
+        chart_db, tmp_path, monkeypatch, body_px, reference_cm, expected):
+    from streamlit.testing.v1 import AppTest
+    import database.engine as database_engine
+    import ui.garment as garment_ui
+    from core.calibration import calibrate_two_point
+    from core.calibration_provenance import frame_identity
+    from core.garment_vision import Outline, Proposal
+    from core.inspection_sessions import start_session
+
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", chart_db)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(chart_db))
+    monkeypatch.setattr(garment_service, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(reporting, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(garment_ui, "configured_models", lambda: ModelBundle(status="DISABLED"))
+
+    height, width = 1600, 1400
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    mask = np.full((height, width), 255, dtype=np.uint8)
+    result_outline = Outline(image.copy(), mask, category="SHIRT", version="physical-streamlit-fixture")
+    body = ((500.0, 50.0), (500.0, 50.0 + body_px))
+    chest = ((180.0, 300.0), (1220.0, 300.0))
+    proposals = {"body_length": Proposal(body, evidence="CONTOUR"),
+                 "chest_width": Proposal(chest, evidence="CONTOUR")}
+    monkeypatch.setattr(garment_ui, "detect_outline", lambda *args, **kwargs: result_outline)
+    monkeypatch.setattr(garment_ui, "propose_landmarks", lambda *args, **kwargs: (proposals, []))
+
+    source_name, camera_id, captured_at = "real-shirt-a.png", "synthetic-camera-a", 1.0
+    profile = calibrate_two_point((10, 10), (210, 10), reference_cm,
+                                  camera_id=camera_id, image_size=(width, height))
+    identity = frame_identity(source_name, camera_id, captured_at, width, height)
+    with get_db_session(chart_db) as session:
+        chart = create_operator_standard(session, category="SHIRT", size="M", common_tolerance=1.0,
+            dimensions=[{"dimension": "body_length", "target_cm": 70.0},
+                        {"dimension": "chest_width", "target_cm": 52.0, "offset_cm": 2.5}])
+        inspection_session = start_session(session, chart, name="Upgrade 7 real measurement test")
+        chart_id, inspection_session_id = chart.id, inspection_session.id
+
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.session_state["captured_bgr"] = image
+    app.session_state["source_name"] = source_name
+    app.session_state["camera_id"] = camera_id
+    app.session_state["capture_timestamp"] = captured_at
+    app.session_state["capture_source_type"] = "image_upload"
+    app.session_state["calibration"] = profile
+    app.session_state["manual_calibration_frame"] = identity
+    app.session_state["calibration_method"] = "Manual scale from known length"
+    app.session_state["garment_session_id"] = inspection_session_id
+    app.session_state["garment_active_chart_id"] = chart_id
+    app = app.run(timeout=60)
+    app.button(key="garment_analyze").click().run(timeout=60)
+    assert not app.exception
+    if reference_cm > 0:
+        next(widget for widget in app.checkbox if "independently measured the reference" in widget.label).check().run(timeout=60)
+        assert not app.exception
+    next(widget for widget in app.checkbox if "fully visible garment" in widget.label).check().run(timeout=60)
+
+    app.selectbox(key="garment_mark_focus").set_value("body_length").run(timeout=60)
+    app.checkbox(key="garment_mark_verify_body_length").check().run(timeout=60)
+    app.button(key="garment_mark_verify_apply_body_length").click().run(timeout=60)
+    app.selectbox(key="garment_mark_focus").set_value("chest_width").run(timeout=60)
+    app.checkbox(key="garment_mark_manual_chest_width").check().run(timeout=60)
+    app.session_state["garment_mark_points_chest_width_points"] = [(500.0, 250.0), *chest]
+    app.run(timeout=60)
+    app.button(key="garment_mark_apply_chest_width").click().run(timeout=60)
+    assert not app.exception
+
+    table = next(frame.value for frame in app.dataframe if {"Measurement", "Pixels", "Actual"} <= set(frame.value.columns))
+    rows = table.set_index("Measurement")
+    if reference_cm > 0:
+        assert rows.loc["Body Length", "Pixels"] == f"{float(body_px):.1f} px"
+        assert rows.loc["Body Length", "Actual"] == f"{body_px / 20:.2f} cm"
+        assert rows.loc["Body Length", "Status"] == expected
+        assert rows.loc["Chest Width", "Pixels"] == "1040.0 px"
+        assert rows.loc["Chest Width", "Actual"] == "52.00 cm"
+        assert rows.loc["Chest Width", "Status"] == "PASS"
+        assert "manual-two-point" in " ".join(item.value for item in app.caption)
+        assert "20 px/cm" in " ".join(item.value for item in app.caption)
+    else:
+        assert profile.valid is False
+        assert any("NO ELIGIBLE SCALE" in item.value for item in app.caption)
+        assert rows.loc["Body Length", "Pixels"] == "1400.0 px"
+        assert rows.loc["Body Length", "Actual"] == "Unavailable"
+        assert rows.loc["Chest Width", "Actual"] == "Unavailable"
+        assert any("TEST INCOMPLETE" in str(item.value) for item in app.markdown)
+
+
+def test_streamlit_sequential_captures_keep_standard_and_mode_clear_review_state(chart_db, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import database.engine as database_engine
+    import ui.garment as garment_ui
+    from core.garment_vision import Outline
+    from core.inspection_sessions import start_session
+
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", chart_db)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(chart_db))
+    image = np.zeros((180, 160, 3), dtype=np.uint8)
+    result_outline = Outline(image.copy(), np.full((180, 160), 255, dtype=np.uint8),
+                             category="SHIRT", version="sequential-streamlit-fixture")
+    monkeypatch.setattr(garment_ui, "configured_models", lambda: ModelBundle(status="DISABLED"))
+    monkeypatch.setattr(garment_ui, "detect_outline", lambda *args, **kwargs: result_outline)
+    monkeypatch.setattr(garment_ui, "propose_landmarks", lambda *args, **kwargs: ({}, []))
+    with get_db_session(chart_db) as session:
+        chart = create_operator_standard(session, category="SHIRT", size="M", common_tolerance=1,
+            dimensions=[{"dimension": "body_length", "target_cm": 70},
+                        {"dimension": "chest_width", "target_cm": 52, "offset_cm": 2.5}])
+        active = start_session(session, chart, name="Sequential Streamlit acceptance")
+        chart_id, session_id = chart.id, active.id
+
+    app = AppTest.from_file("app.py").run(timeout=60)
+    app.session_state["garment_session_id"] = session_id
+    app.session_state["garment_active_chart_id"] = chart_id
+    app.session_state["garment_measurement_mode_value"] = "SIMULATION"
+    app.session_state["captured_bgr"] = image.copy()
+    app.session_state["source_name"] = "garment-a.png"
+    app.session_state["camera_id"] = "upload-a"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["capture_source_type"] = "image_upload"
+    app.run(timeout=60)
+    assert app.radio(key="garment_measurement_mode").value == "SIMULATION"
+    app.session_state["garment_review"] = {"reviews": {"body_length": Review("MANUAL", ((5, 5), (5, 80)))}}
+    app.session_state["garment_mark_points_body_length_points"] = [(5.0, 5.0), (5.0, 80.0)]
+
+    for index, name in enumerate(("garment-b.png", "garment-c.png"), start=2):
+        app.session_state["garment_reset_pending"] = True
+        app.session_state["capture_generation"] = index
+        app.run(timeout=60)
+        assert not app.exception
+        assert "captured_bgr" not in app.session_state
+        assert "garment_review" not in app.session_state
+        assert app.session_state["garment_session_id"] == session_id
+        assert app.session_state["garment_active_chart_id"] == chart_id
+        assert app.session_state["garment_measurement_mode_value"] == "SIMULATION"
+
+        app.session_state["captured_bgr"] = image.copy()
+        app.session_state["source_name"] = name
+        app.session_state["camera_id"] = f"upload-{index}"
+        app.session_state["capture_timestamp"] = float(index)
+        app.session_state["capture_source_type"] = "image_upload"
+        app.run(timeout=60)
+        assert not app.exception
+        assert app.radio(key="garment_measurement_mode").value == "SIMULATION"
+        assert any("ACTIVE STANDARD" in item.value and "Size M" in item.value for item in app.markdown)
+        assert "garment_review" not in app.session_state
+
+        next(widget for widget in app.number_input if widget.label == "Simulated pixels per centimetre").set_value(20.0).run(timeout=60)
+        app.button(key="garment_analyze").click().run(timeout=60)
+        next(widget for widget in app.checkbox if "fully visible garment" in widget.label).check().run(timeout=60)
+        assert not app.exception
+        assert app.session_state["garment_review"]["reviews"] == {}
+
+
 def test_additive_garment_tables_preserve_legacy_inspections(tmp_path):
     engine = build_engine(get_database_url(tmp_path / "legacy.sqlite3"))
     Base.metadata.create_all(engine, tables=[table for table in Base.metadata.sorted_tables
@@ -1172,7 +1444,9 @@ def test_next_garment_clears_manual_and_image_state_but_keeps_verified_station()
              "manual_two_point_length_cm": 25.0, "manual_two_point_length_confirmed": True,
              "two_point_points": [(12.0, 25.0), (212.0, 25.0)], "two_point_generation": 4,
              "garment_mark_points_chest": [(1, 2)], "garment_outline_cache": object(),
-             "station_id": 4, "station_calibration_profile_id": 9}
+             "station_id": 4, "station_calibration_profile_id": 9,
+             "garment_measurement_mode": "SIMULATION",
+             "garment_measurement_mode_value": "SIMULATION"}
     reset_garment_transients(state)
     assert "captured_bgr" not in state and "calibration" not in state
     assert "manual_measurements" not in state and "garment_mark_points_chest" not in state
@@ -1181,3 +1455,5 @@ def test_next_garment_clears_manual_and_image_state_but_keeps_verified_station()
     assert state["two_point_points"] == [] and state["two_point_generation"] == 5
     assert state["garment_session_id"] == 7
     assert state["station_id"] == 4 and state["station_calibration_profile_id"] == 9
+    assert state["garment_measurement_mode"] == "SIMULATION"
+    assert state["garment_measurement_mode_value"] == "SIMULATION"

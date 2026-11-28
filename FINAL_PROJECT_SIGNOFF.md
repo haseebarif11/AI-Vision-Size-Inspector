@@ -1,3 +1,33 @@
+# Final Project Signoff — AI Vision Size Inspector (Garment Upgrade 7)
+
+Date: 2026-11-28
+
+## Upgrade 7 final review
+
+The simulation and real-measurement software workflows are finalized for review. The selected declared-size standard drives QC directly; a size suggestion is informational and is not required. Review now shows measured pixel distance, active calibration source and px/cm factor, converted centimetres when scale and reviewed points are valid, and a reason with the next corrective action when a POM is unavailable. Proposed body-length landmarks have an explicit operator confirmation step.
+
+Simulation mode is visibly labeled and its image-specific entered scale is not carried to another garment. Real-mode uploads invalidate image-bound calibration and manual points. Sequential Streamlit AppTests verify that the pinned standard and measurement mode persist while garment image, landmarks, calibration evidence, and result are reset for each new capture. Saved simulated results can be reopened and their SQLite/CSV values preserve simulation provenance.
+
+The malformed TROUSER test fixture was corrected to use a POM that does not require an offset. Production measurement validation remains intact.
+
+## Upgrade 7 verification
+
+- Complete pytest suite in an isolated Python 3.13.17 environment with all direct `requirements.txt` distributions installed: **173 passed, 1 skipped, 0 failed**.
+- The sole skip is the optional ONNX integration test because `onnxruntime` is not listed as a direct dependency and is not installed. `pip check` reported no broken requirements.
+- Streamlit AppTests cover simulation PASS (70 cm body length, 52 cm chest), FAIL, missing-landmark INCOMPLETE, pixel/cm display, manual review, save/reopen, real-mode known-scale PASS/FAIL/INCOMPLETE, sequential captures, and calibration isolation.
+- Existing and updated UI tests cover known-length calibration confirmation, synthetic ArUco detection, geometrically known perspective correction, saved reports, and SQLite persistence.
+- `compileall` and `git diff --check` passed.
+
+The UI tests use deterministic synthetic masks and geometry. No independently measured physical garments or physical calibration target were available, so physical measurement accuracy and production acceptance remain **unverified**. No separate interactive browser session was run for Upgrade 7; the UI workflow checks used Streamlit AppTest. Tests used temporary databases and no operational SQLite database was deleted or reset.
+
+See [REAL_AND_SIMULATION_FINAL_FIX_REPORT.md](REAL_AND_SIMULATION_FINAL_FIX_REPORT.md) for findings, detailed workflow evidence, and limits.
+
+## Previous signoff record
+
+The following Upgrade 5 signoff is retained as historical evidence.
+
+---
+
 # Final Project Signoff — AI Vision Size Inspector (Garment Upgrade 5)
 
 Date: 2026-11-27

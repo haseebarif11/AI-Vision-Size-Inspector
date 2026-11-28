@@ -1,32 +1,44 @@
 # Real and Simulation Measurement Fix Report
 
-## Root cause
+Date: 2026-11-28
+Scope: AI Vision Size Inspector — Garment Upgrade (7)
 
-The garment pipeline already used one measurement and decision engine for both modes. It first validates reviewed pixel paths, then converts those same path lengths using the selected pixels-per-centimetre value. Simulation scale is separately marked as simulated and cannot pass the physical calibration gate.
+## Findings
 
-The incomplete result occurred because visible contour lines were only proposals. For body length and chest width, the backend deliberately withheld contour-only points until an operator reviewed them. The body-length proposal had no review action for acknowledging verified coordinates; the operator had to enter them again manually. A visible line therefore did not mean the endpoints had been accepted. Chest width additionally follows an explicit offset protocol and needs the operator to verify the reference point and endpoints. Missing reviewed POMs correctly remained unavailable and prevented PASS.
+Both measurement modes use the same garment review, pixel-path, calibration conversion, and standard-comparison engine. The original incomplete result was caused by a reviewed-landmark handoff: a visible contour line was only a proposal. Body length and chest width remained unavailable until an operator confirmed or corrected their endpoints. Body length had no clear action for confirming a proposed line; operators had to enter it again manually. Chest width also requires a reviewed protocol offset reference. The decision engine correctly refused PASS while required measurements were unavailable.
 
-The initial suite also contained an unrelated failing test fixture: its trouser test selected `hip_width` as a second POM but omitted the required offset. The standard validator correctly rejected that invalid fixture. The test now selects a second POM that does not require an offset; validation remains strict.
+The reported trouser test failure was a bad test fixture. It chose `hip_width`, which requires a positive offset, but provided none. The fixture now chooses a valid POM that does not require an offset. Production validation was not weakened.
 
-## Changes made
+## Changes
 
-- `ui/garment.py`: added an explicit endpoint-verification checkbox and action for proposed non-seam, non-offset paths such as body length. Confirmation records the points as operator-reviewed; it does not silently accept a contour proposal.
-- `ui/garment.py`: the quick-test shirt standard now starts chest width with an editable illustrative 2.5 cm offset, with a clear note that this is not a manufacturer-approved protocol.
-- `tests/test_garment_upgrade.py`: corrected the invalid test fixture and added simulation regression scenarios for 1,400 px / 20 px-per-cm = 70 cm, 1,040 px / 20 px-per-cm = 52 cm, out-of-tolerance body length, missing required body length, and invariant pixel paths when only the scale changes.
+- `ui/garment.py`: added a clear operator confirmation action for proposed non-seam, non-offset endpoints; added pixel distance, active calibration source and px/cm, and reason/next-step details to review; clarified that size suggestion is informational and does not gate QC against the declared-size standard.
+- `ui/garment.py`: kept the selected measurement mode across sequential images while keeping each simulated scale entry image-specific.
+- `core/inspection_sessions.py`: reset image-specific review widget values without carrying landmark coordinates or confirmations into the next garment.
+- `tests/test_garment_upgrade.py`: added Streamlit `AppTest` workflows for simulated PASS/FAIL/INCOMPLETE, table values, save/resume, real-mode PASS/FAIL/INCOMPLETE, and sequential image capture with the pinned standard and mode retained.
+- `tests/test_ui_calibration_safety.py`: added upload-to-upload calibration isolation coverage.
+- `tests/test_runtime_dependencies.py`: verifies every direct distribution in `requirements.txt` is installed in the test environment.
 
-## Verification
+## Test environment and results
 
-- Before changes: `python -m pytest -q` — 159 passed, 1 failed, 1 skipped. The failure was the invalid missing-offset test fixture described above.
-- After changes: `python -m pytest -q` — 163 passed, 1 skipped.
-- Focused regression run — 5 passed, 46 deselected.
-- `git diff --check` — passed.
-- Streamlit `AppTest` integration checks run as part of the full suite; no exception was reported by the suite.
-- A separate live-browser session was not run.
+An isolated Python 3.13.17 test environment was created under the ignored `.codex-test-venv` directory. All 11 direct `requirements.txt` distributions installed, including Streamlit 1.45.1, `streamlit-image-coordinates` 0.3.1, and ArUco-capable `opencv-contrib-python-headless` 4.12.0.88. `pip check` reported no broken requirements; the requirements smoke test passed.
 
-## Acceptance coverage and limitations
+Full suite command: `.codex-test-venv\\Scripts\\python.exe -m pytest -q -rs`
 
-The automated tests verify the requested simulated PASS and FAIL arithmetic, missing-landmark INCOMPLETE behavior, manual reviewed paths, persistence/provenance, PDF and CSV simulation labeling, physical-reference eligibility rules, ArUco behavior when supported by the installed OpenCV build, station compatibility, and sequential inspection state covered by the existing suite.
+Result: **173 passed, 1 skipped, 0 failed**.
 
-No independently measured physical garment or reference target was supplied. Real PASS/FAIL physical accuracy, ruler placement on the same garment plane, ArUco perspective accuracy, and a live fixed-camera production station therefore remain unverified. A single RGB image also cannot establish fabric thickness, stretch, folds, or true three-dimensional dimensions. One ArUco marker alone does not establish reliable planar rectification for arbitrary perspective; the existing calibration checks require appropriate geometry.
+The one skip is the optional ONNX model integration test because `onnxruntime` is not in `requirements.txt` and is not installed. With OpenCV contrib installed, the synthetic ArUco marker UI tests ran rather than being skipped.
 
-The regression measurements use deterministic synthetic geometry and an operator-confirmed test path. They establish software arithmetic and decision behavior, not physical measurement accuracy or model accuracy on arbitrary photographs.
+Additional checks: `python -m compileall -q core ui tests app.py` passed in the isolated environment; `git diff --check` passed.
+
+## Workflow evidence
+
+- **Simulation UI:** Shirt M standard, 20 px/cm, 1,400 px body length → 70 cm, and 1,040 px chest width → 52 cm. The Streamlit table shows pixel and centimetre values. The UI reports SIMULATED PASS. A 1,500 px body length reports 75 cm and SIMULATED FAIL. Missing body-length points report unavailable and SIMULATED INCOMPLETE.
+- **Persistence:** the Streamlit Review and Save flow stored the simulated result. A fresh AppTest session resumed the inspection session; saved history showed SIMULATED PASS. Reloaded SQLite evidence retained mode, pixel distances, and converted values; CSV export retained the simulated label.
+- **Real-mode software path:** a known-length reference fixture establishes 20 px/cm. Reviewed 1,400 px / 1,040 px paths convert to 70 cm / 52 cm and pass; the 1,500 px body path converts to 75 cm and fails. A zero-length reference is rejected and produces TEST INCOMPLETE with no fabricated centimetre values under the operator-defined test standard.
+- **Calibration and geometry:** the UI test enters a known reference length, requires operator confirmation, and computes the scale. Synthetic ArUco detection and geometrically known perspective-rectification tests pass. A separate two-upload UI test verifies that calibration and manual points from the first image do not carry to the second.
+- **Sequential state:** Streamlit AppTest exercises the reset path over additional captures; the selected standard and measurement mode persist while reviewed landmarks reset. Existing session tests also cover a one-garment session and 100 saved inspections.
+- **Reports and records:** the existing suite and the new persistence check verify measurement provenance and simulation labels in SQLite and CSV; PDF generation and labeling are covered by existing garment-report tests.
+
+The UI acceptance tests use deterministic synthetic masks and reference coordinates to verify software behavior. They do not establish model accuracy on arbitrary images. No independently measured physical garment or physical calibration target was supplied, so physical garment accuracy and production PASS/FAIL remain **unverified**. ArUco and perspective checks validate software geometry against synthetic fixtures, not real camera accuracy. No separate interactive browser session was run; Streamlit UI coverage used `AppTest`.
+
+No operational SQLite database was deleted or reset. Tests used isolated temporary databases.

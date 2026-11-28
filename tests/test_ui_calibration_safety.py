@@ -104,6 +104,74 @@ def test_valid_manual_calibration_requires_confirmation_then_accepts(tmp_path, m
     engine.dispose()
 
 
+def test_streamlit_uploaded_image_change_clears_frame_bound_physical_calibration(tmp_path, monkeypatch):
+    engine = build_engine(f"sqlite:///{(tmp_path / 'upload-calibration-isolation.db').as_posix()}")
+    init_db(engine)
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(engine))
+
+    width, height = 320, 240
+    app = AppTest.from_file("app.py").run(timeout=60)
+    first = frame_identity("first-upload.png", "upload:first-upload.png", 1.0, width, height)
+    profile = calibrate_two_point((10, 10), (210, 10), 10,
+                                  camera_id="upload:first-upload.png", image_size=(width, height))
+    app.session_state["captured_bgr"] = np.full((height, width, 3), 230, dtype=np.uint8)
+    app.session_state["source_name"] = "first-upload.png"
+    app.session_state["camera_id"] = "upload:first-upload.png"
+    app.session_state["capture_source_type"] = "image_upload"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["calibration"] = profile
+    app.session_state["manual_calibration_frame"] = first
+    app.session_state["garment_body_length_points"] = [(40.0, 20.0), (40.0, 200.0)]
+    app = app.run(timeout=60)
+    assert not app.exception
+    assert app.session_state["calibration"].valid
+
+    app.session_state["captured_bgr"] = np.full((height, width, 3), 210, dtype=np.uint8)
+    app.session_state["source_name"] = "second-upload.png"
+    app.session_state["camera_id"] = "upload:second-upload.png"
+    app.session_state["capture_timestamp"] = 2.0
+    app = app.run(timeout=60)
+    assert not app.exception
+    assert app.session_state["calibration"] is None
+    assert app.session_state["manual_calibration_frame"] is None
+    assert app.session_state["garment_body_length_points"] == []
+    engine.dispose()
+
+
+def test_upload_switch_never_reuses_first_image_calibration(tmp_path, monkeypatch):
+    engine = build_engine(f"sqlite:///{(tmp_path / 'upload-scale-isolation.db').as_posix()}")
+    init_db(engine)
+    monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
+    monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(engine))
+    width, height = 320, 240
+    app = AppTest.from_file("app.py").run(timeout=60)
+    image_a = frame_identity("shirt-a.png", "upload:shirt-a.png", 1.0, width, height)
+    profile = calibrate_two_point((10, 10), (210, 10), 10,
+                                  camera_id="upload:shirt-a.png", image_size=(width, height))
+    app.session_state["captured_bgr"] = np.full((height, width, 3), 220, dtype=np.uint8)
+    app.session_state["source_name"] = "shirt-a.png"
+    app.session_state["camera_id"] = "upload:shirt-a.png"
+    app.session_state["capture_timestamp"] = 1.0
+    app.session_state["capture_source_type"] = "image_upload"
+    app.session_state["calibration"] = profile
+    app.session_state["manual_calibration_frame"] = image_a
+    app.session_state["garment_measurement_mode"] = "REAL MEASUREMENT"
+    app.run(timeout=60)
+    assert app.session_state["calibration"].pixels_per_cm == pytest.approx(20)
+
+    app.session_state["captured_bgr"] = np.full((height, width, 3), 200, dtype=np.uint8)
+    app.session_state["source_name"] = "shirt-b.png"
+    app.session_state["camera_id"] = "upload:shirt-b.png"
+    app.session_state["capture_timestamp"] = 2.0
+    app.session_state["capture_source_type"] = "image_upload"
+    app = app.run(timeout=60)
+    assert not app.exception
+    assert app.session_state["calibration"] is None
+    assert app.session_state["manual_calibration_frame"] is None
+    engine.dispose()
+
+
 def test_review_shows_shirt_pixels_before_calibration_and_both_units_after(tmp_path, monkeypatch):
     engine = build_engine(f"sqlite:///{(tmp_path / 'review-units.db').as_posix()}")
     init_db(engine)

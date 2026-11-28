@@ -42,7 +42,30 @@ def reset_garment_transients(state: MutableMapping) -> None:
         state[f"{picker}_last_click"] = None
         state[f"{picker}_generation"] = int(state.get(f"{picker}_generation", 0)) + 1
     for key in list(state):
-        if key.startswith("garment_mark_"):
+        if not key.startswith("garment_mark_"):
+            continue
+        # Reset widget-backed review keys before the next image is rendered.
+        # Keeping their keys alive for this rerun avoids stale Streamlit widget
+        # references while ensuring no points or confirmations carry forward.
+        if key in {"garment_mark_focus"}:
+            state[key] = None
+        elif key == "garment_mark_layer":
+            state[key] = "All"
+        elif key == "garment_mark_image_size":
+            state[key] = "Fit"
+        elif key.endswith("_points"):
+            state[key] = []
+        elif key.endswith("_last_click"):
+            state[key] = None
+        elif key.endswith(("_tx", "_ty")):
+            state[key] = 0.0
+        elif "_count_" in key:
+            state[key] = 5
+        elif any(token in key for token in ("_apply_", "_missing_", "_auto_", "_clear", "_add_typed")):
+            state.pop(key, None)
+        elif key.startswith(("garment_mark_manual_", "garment_mark_verify_", "garment_mark_seam_")):
+            state[key] = False
+        else:
             state.pop(key, None)
 
 
