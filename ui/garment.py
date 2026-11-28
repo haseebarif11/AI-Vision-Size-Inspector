@@ -387,9 +387,13 @@ def _render_quick_test_standard():
                 values[name]["basis"] = st.selectbox(f"{name} protocol", basis_options,
                     key=f"quick_{category}_{name}_basis")
             if pom.offset:
+                demo_chest = category == "SHIRT" and name == "chest_width"
                 values[name]["offset_cm"] = st.number_input(
-                    f"{name} protocol offset (cm) · enter the approved distance", min_value=0.0,
-                    value=0.0, step=0.1, key=f"quick_{category}_{name}_offset")
+                    f"{name} protocol offset (cm)" + (" · demonstration default" if demo_chest else " · enter the approved distance"),
+                    min_value=0.0, value=2.5 if demo_chest else 0.0, step=0.1,
+                    help=("The quick-test shirt uses an illustrative line 2.5 cm below the estimated lower armhole. "
+                          "This is a demonstration protocol, not a manufacturer-approved POM." if demo_chest else None),
+                    key=f"quick_{category}_{name}_offset")
         operator = st.text_input("Operator (optional)", key="quick_standard_operator")
         use = st.form_submit_button("Use This Standard", type="primary")
     if not use:
@@ -675,11 +679,11 @@ def _review_and_save(session, image, identity, source_type, chart, declared, ent
             issue = proposal_review_issue(name, pom, proposal)
             if issue:
                 st.caption(issue)
-                if (name in {"sleeve_length_left", "sleeve_length_right"}
-                        and proposal.evidence == "CONTOUR" and len(proposal.points) == 2):
-                    verified = st.checkbox("Both proposed points match the visible shoulder seam and outer cuff.",
-                                           key=f"garment_mark_verify_{name}")
-                    if st.button("Use verified sleeve points", key=f"garment_mark_verify_apply_{name}",
+                if not pom.path and not pom.offset and proposal.points:
+                    verified = st.checkbox(
+                        "I checked every proposed endpoint against the garment and this measurement protocol.",
+                        key=f"garment_mark_verify_{name}")
+                    if st.button("Use verified proposed points", key=f"garment_mark_verify_apply_{name}",
                                  disabled=not verified):
                         _review_event(work, name, Review("MANUAL", proposal.points))
             elif st.button("Accept proposed points", key=f"garment_mark_auto_{name}"):

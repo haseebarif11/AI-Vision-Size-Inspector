@@ -180,7 +180,8 @@ def test_quick_test_standards_are_one_size_and_never_copy_targets(chart_db, cate
         for size, target in sizes:
             chart = create_operator_standard(db, category=category, size=size, common_tolerance=1.0,
                 dimensions=[{"dimension": pom, "target_cm": target, "required": True, "basis": "direct"},
-                            {"dimension": next(n for n in PROTOCOLS[category] if n != pom),
+                            {"dimension": next(n for n in PROTOCOLS[category]
+                                                if n != pom and not PROTOCOLS[category][n].offset),
                              "target_cm": target + 10, "required": True, "basis": "direct"}])
             charts.append(chart.id)
             assert chart.metadata_snapshot["standard_mode"] == "OPERATOR_DEFINED"
@@ -290,6 +291,67 @@ def test_simulation_scale_converts_pixels_but_is_never_physical_calibration(char
     with get_db_session(chart_db) as session:
         assert check_scale(session, scale.profile, frame_size=(450, 360), camera_id=None,
                            source_type="synthetic", same_frame=True, reference_confirmed=True).pixels_per_cm is None
+
+
+@pytest.mark.parametrize(("body_px", "expected_status"), [(1400, "PASS"), (1500, "FAIL")])
+def test_simulated_body_length_and_chest_share_reviewed_pixel_paths(chart_db, body_px, expected_status):
+    from core.garment_vision import Outline, Proposal
+
+    image = np.zeros((1600, 1400, 3), dtype=np.uint8)
+    mask = np.full((1600, 1400), 255, dtype=np.uint8)
+    reviewed_outline = Outline(image, mask, category="SHIRT")
+    body = ((500.0, 50.0), (500.0, 50.0 + body_px))
+    chest = ((180.0, 300.0), (1220.0, 300.0))
+    scale = simulated_garment_scale(20, (1400, 1600))
+    with get_db_session(chart_db) as session:
+        chart = create_operator_standard(session, category="SHIRT", size="M", common_tolerance=1,
+            dimensions=[{"dimension": "body_length", "target_cm": 70},
+                        {"dimension": "chest_width", "target_cm": 52, "offset_cm": 2.5}])
+        declared = eligible_entries(chart)[0]
+        decision, _, evidence = evaluate_garment(
+            chart, declared, reviewed_outline, "Front", scale,
+            {"body_length": Proposal(body), "chest_width": Proposal(chest)},
+            {"body_length": Review("MANUAL", body),
+             "chest_width": Review("MANUAL", chest, anchor=(500.0, 250.0))},
+            flat_confirmed=True, entries=eligible_entries(chart))
+        assert decision.overall_status == expected_status
+        assert evidence["body_length"]["actual_px"] == pytest.approx(body_px)
+        assert evidence["chest_width"]["actual_px"] == pytest.approx(1040)
+        assert decision.dimensions[0].actual_cm == pytest.approx(body_px / 20)
+        assert decision.dimensions[1].actual_cm == pytest.approx(52)
+        if body_px == 1400:
+            slower_scale = simulated_garment_scale(10, (1400, 1600))
+            _, _, slower_evidence = evaluate_garment(
+                chart, declared, reviewed_outline, "Front", slower_scale, {},
+                {"body_length": Review("MANUAL", body),
+                     "chest_width": Review("MANUAL", chest, anchor=(500.0, 275.0))},
+                flat_confirmed=True, entries=eligible_entries(chart))
+            assert slower_evidence["body_length"]["actual_px"] == evidence["body_length"]["actual_px"]
+            assert slower_evidence["chest_width"]["actual_px"] == evidence["chest_width"]["actual_px"]
+            assert slower_evidence["body_length"]["actual_cm"] == pytest.approx(140)
+            assert slower_evidence["chest_width"]["actual_cm"] == pytest.approx(104)
+
+
+def test_simulated_incomplete_when_required_body_length_is_unreviewed(chart_db):
+    from core.garment_vision import Outline, Proposal
+
+    image = np.zeros((1600, 1400, 3), dtype=np.uint8)
+    outline_result = Outline(image, np.full((1600, 1400), 255, dtype=np.uint8), category="SHIRT")
+    chest = ((180.0, 300.0), (1220.0, 300.0))
+    with get_db_session(chart_db) as session:
+        chart = create_operator_standard(session, category="SHIRT", size="M", common_tolerance=1,
+            dimensions=[{"dimension": "body_length", "target_cm": 70},
+                        {"dimension": "chest_width", "target_cm": 52, "offset_cm": 2.5}])
+        decision, _, evidence = evaluate_garment(
+            chart, eligible_entries(chart)[0], outline_result, "Front",
+            simulated_garment_scale(20, (1400, 1600)),
+            {"body_length": Proposal(()), "chest_width": Proposal(chest)},
+            {"chest_width": Review("MANUAL", chest, anchor=(500.0, 250.0))},
+            flat_confirmed=True, entries=eligible_entries(chart))
+        assert decision.overall_status == "INCOMPLETE"
+        assert decision.dimensions[0].actual_cm is None
+        assert decision.dimensions[1].actual_cm == pytest.approx(52)
+        assert evidence["body_length"]["status"] == "MISSING"
 
 
 def test_simulated_inspection_keeps_provenance_without_physical_calibration(chart_db, tmp_path, monkeypatch):
