@@ -526,10 +526,14 @@ def test_all_streamlit_navigation_pages_render_without_exceptions(tmp_path, monk
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
     app = AppTest.from_file("app.py").run(timeout=60)
     assert not app.exception
+    assert any(title.value == "Automatic Garment Inspection" for title in app.title)
+    assert any("Create or manage standards" in item.label for item in app.expander)
+    app.radio(key="page").set_value("Measurement Studio").run(timeout=60)
+    assert not app.exception
     assert [tab.label for tab in app.tabs] == [
         "Capture", "Calibrate", "Measure", "Review & export", "Automatic Garment Inspection",
     ]
-    for page in ["Measurement Studio", "Inspection Station Setup", "Inspection History", "More tools"]:
+    for page in ["Automatic Garment Inspection", "Measurement Studio", "Inspection Station Setup", "Inspection History", "More tools"]:
         app.radio(key="page").set_value(page).run(timeout=60)
         assert not app.exception, f"Streamlit page {page!r} raised: {app.exception}"
     for tool in ["Product Catalog", "Product Standards", "Analytics", "Accuracy Validation",

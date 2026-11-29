@@ -19,6 +19,10 @@ from sqlalchemy.orm import selectinload
 
 from core.errors import VisionError
 from config.settings import PROJECT_ROOT
+from core.calibration import aruco_available
+from core.calibration_provenance import frame_identity
+from core.calibration_target import TARGET_SOURCE, detect_printed_target
+from core.image_processing import load_image_bytes
 from core.garment_charts import (EXAMPLE_LABEL, approve_chart, catalog_variants, create_operator_standard,
                                  eligible_entries, load_chart, validate_chart)
 from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
@@ -28,6 +32,7 @@ from core.garment_protocol import PROTOCOLS
 from core.garment_vision import (assemble_model_proposals, automatic_measurement_eligibility,
                                  detect_outline, propose_landmarks)
 from core.reporting import generate_inspection_pdf, generate_session_pdf
+from core.measurement_models import SegmentationParams
 from database.engine import get_db_session
 from database.models import GarmentChart, GarmentInspectionEvidence, Inspection, InspectionMeasurement, InspectionSession
 from database.repositories import RepositoryError
@@ -40,6 +45,106 @@ OFFSET_REFERENCES = {
     "upper_thigh_width": "the visible crotch junction",
     "knee_width": "the visible crotch junction",
 }
+
+
+def _automatic_upload_changed():
+    st.session_state.automatic_upload_nonce = uuid4().hex
+    st.session_state.pop("garment_auto_result", None)
+
+
+def render_automatic_garment_page():
+    """Standalone primary workflow: standard, one upload, automatic result."""
+    if st.session_state.pop("garment_reset_pending", False):
+        from core.inspection_sessions import reset_garment_transients
+        reset_garment_transients(st.session_state)
+    st.title("Automatic Garment Inspection")
+    st.caption("Choose a standard, upload one flat garment image, then inspect it automatically.")
+    state = st.session_state
+    if state.pop("garment_clear_upload", False):
+        state.pop("automatic_garment_upload", None)
+        state.pop("automatic_upload_nonce", None)
+
+    active_id = state.get("garment_session_id")
+    active = get_session_record(active_id)
+    if active is None or active.status != "ACTIVE":
+        state.pop("garment_session_id", None)
+        with get_db_session() as session:
+            charts = list(session.scalars(select(GarmentChart).order_by(
+                GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
+            charts = [chart for chart in charts if eligible_entries(chart)]
+            if charts:
+                mapping = {chart.id: chart for chart in charts}
+                chosen = st.selectbox("Active standard", list(mapping),
+                                      format_func=lambda key: _chart_label(mapping[key]),
+                                      key="automatic_standard_choice")
+                if st.button("Use Standard", type="primary", key="automatic_use_standard"):
+                    from core.inspection_sessions import start_session
+                    record = start_session(session, mapping[chosen], name="Automatic inspection")
+                    state.garment_session_id = record.id
+                    state.garment_active_chart_id = record.active_chart_id
+                    st.rerun()
+            else:
+                st.info("Create a test standard or approve a production standard to begin.")
+        with st.expander("Create or manage standards", expanded=not bool(charts)):
+            _render_quick_test_standard()
+            render_garment_charts()
+        if not charts:
+            return
+        return
+
+    with get_db_session() as session:
+        chart = session.get(GarmentChart, active.active_chart_id)
+        st.markdown(f"**Active Standard:** {_chart_label(chart)}")
+        entry_rows = eligible_entries(chart)
+        if entry_rows:
+            entry = entry_rows[0]
+            st.caption(" · ".join(
+                f"{dimension.dimension_name.replace('_', ' ').title()}: {dimension.target_cm:g} "
+                f"±{max(dimension.lower_tolerance_cm, dimension.upper_tolerance_cm):g} cm"
+                for dimension in entry.specification.dimensions))
+        st.caption(f"Inspection session {active.session_key}; the standard stays active for the next garment.")
+
+    upload = st.file_uploader("Upload Garment", type=["png", "jpg", "jpeg"],
+                               key="automatic_garment_upload", on_change=_automatic_upload_changed)
+    if upload is None:
+        st.info("Upload one garment image to continue.")
+        return
+    settings = state.settings
+    image = load_image_bytes(upload.getvalue(), upload.name,
+                             max_bytes=settings.max_upload_bytes(), min_edge=settings.min_edge,
+                             max_edge=settings.max_edge)
+    content_hash = hashlib.sha256(upload.getvalue()).hexdigest()
+    camera_id = f"upload:{content_hash[:16]}"
+    nonce = state.get("automatic_upload_nonce") or uuid4().hex
+    captured_at = nonce
+    identity = frame_identity(upload.name, camera_id, captured_at, image.shape[1], image.shape[0])
+    source_type = "image_upload"
+    state.capture_timestamp = None
+    state.source_name = upload.name
+    state.camera_id = camera_id
+    state.capture_source_type = source_type
+    physical_profile = None
+    calibration_reason = "No known-size reference was detected in this upload."
+    if aruco_available():
+        try:
+            candidate = detect_printed_target(image, camera_id=camera_id)
+            if candidate.valid:
+                physical_profile = candidate
+                calibration_reason = "Size Inspector's 5 cm ArUco reference was detected automatically."
+            else:
+                calibration_reason = candidate.notes or calibration_reason
+        except (VisionError, ValueError) as exc:
+            calibration_reason = str(exc)
+    state.calibration = physical_profile
+    state.manual_calibration_frame = identity if physical_profile else None
+    state.automatic_calibration_reason = calibration_reason
+    state.automatic_image_identity = identity
+    params = SegmentationParams(
+        blur_kernel=settings.blur_kernel, threshold_mode=settings.threshold_mode, invert=settings.invert,
+        morph_kernel=settings.morph_kernel, morph_open=settings.morph_open, morph_close=settings.morph_close,
+        canny_low=settings.canny_low, canny_high=settings.canny_high,
+        min_area_ratio=settings.min_area_ratio)
+    render_garment_inspection(image, identity, params, simple_page=True)
 
 
 def _build_single_size_entry(variant, dimension_values, poms):
@@ -195,14 +300,40 @@ def _render_create_standard_form():
             st.error(str(exc))
 
 
-def render_garment_inspection(image, identity, params, *, mask_detector=None, landmark_detector=None):
-    st.title("Automatic Garment Inspection")
-    st.caption("Enter real garment targets or choose an existing chart. Size labels never create assumed dimensions.")
-    with st.expander("Advanced Settings · Import and approve production standards"):
-        render_garment_charts()
-    if not st.session_state.get("garment_session_id"):
+def render_garment_inspection(image, identity, params, *, mask_detector=None, landmark_detector=None,
+                              simple_page=False):
+    if not simple_page:
+        st.title("Automatic Garment Inspection")
+        st.caption("Enter real garment targets or choose an existing chart. Size labels never create assumed dimensions.")
+        with st.expander("Advanced Settings · Import and approve production standards"):
+            render_garment_charts()
+    if not simple_page and not st.session_state.get("garment_session_id"):
         _render_quick_test_standard()
-    _render_session_controls()
+    if simple_page:
+        if st.button("Change Standard", key="simple_change_standard"):
+            st.session_state.simple_change_standard_open = not st.session_state.get("simple_change_standard_open", False)
+        if st.session_state.get("simple_change_standard_open"):
+            with get_db_session() as standard_session:
+                charts = list(standard_session.scalars(select(GarmentChart).order_by(
+                    GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
+                charts = [chart for chart in charts if eligible_entries(chart)]
+                options = {chart.id: chart for chart in charts}
+                choice = st.selectbox("Standard for subsequent garments", list(options),
+                                      format_func=lambda key: _chart_label(options[key]),
+                                      key="simple_next_standard")
+                if st.button("Apply Standard", key="simple_apply_standard"):
+                    from core.inspection_sessions import change_standard
+                    current = standard_session.get(InspectionSession, st.session_state.garment_session_id)
+                    change_standard(standard_session, current, options[choice])
+                    st.session_state.garment_active_chart_id = options[choice].id
+                    st.session_state.garment_auto_result = None
+                    st.session_state.simple_change_standard_open = False
+                    st.rerun()
+        if st.button("Inspection History", key="simple_inspection_history"):
+            st.session_state.page = "Inspection History"
+            st.rerun()
+    else:
+        _render_session_controls()
     if image is None:
         st.info("Choose or resume a session, upload one garment image in Capture, then inspect it automatically.")
         return
@@ -246,7 +377,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     st.caption(f"Local garment models · {models.status}")
     for detail in models.details:
         st.caption(detail)
-    reference_confirmed = False
+    reference_confirmed = bool(profile and profile.source == TARGET_SOURCE and profile.valid)
     if mode == "REAL MEASUREMENT" and profile and not station_profile_id and profile.source in {
             "manual-two-point", "known-rectangle", "calibration-grid", "aruco"}:
         label = ("I independently measured the reference on the garment plane and confirmed that the camera is directly overhead."
@@ -262,11 +393,9 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                     same_frame=(identity == state.get("station_profile_frame") if station_profile_id is not None
                                 else identity == state.get("manual_calibration_frame")),
                     station_id=station_id, station_profile_id=station_profile_id)
-            elif scale.pixels_per_cm is None:
-                st.error(scale.reason)
-                return
             if scale.pixels_per_cm is None:
-                st.caption(f"{scale.status} · No eligible pixels/cm scale · {scale.reason}")
+                st.warning(f"Physical calibration required · {state.get('automatic_calibration_reason', scale.reason)} "
+                           "Pixel measurements are still calculated when landmarks are eligible.")
                 if mode == "REAL MEASUREMENT":
                     st.info("Physical results need a valid reference measured on this image or a verified fixed-camera calibration. Without one, this inspection will be INCOMPLETE.")
             else:
@@ -277,7 +406,9 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                 mask_detector, landmark_detector, models.instances, models.classifier, models.landmarks)))
             cached = state.get("garment_outline_cache")
             if cached is None or cached[0] != inspection_key:
-                outlined = detect_outline(image, params, scale.profile, source=source or "frame", camera_id=camera_id,
+                geometry_profile = (physical_profile if mode == "SIMULATION" and physical_profile
+                                    else scale.profile)
+                outlined = detect_outline(image, params, geometry_profile, source=source or "frame", camera_id=camera_id,
                                           detector=mask_detector, instances=models.instances, classifier=models.classifier)
                 state.garment_outline_cache = (inspection_key, outlined)
             else:
@@ -286,7 +417,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
             st.error(str(exc))
             return
         if outlined.mask is None:
-            st.error(outlined.reason)
+            st.error(f"Detection unavailable: {outlined.reason}")
             return
         for warning in outlined.warnings:
             st.caption(warning)
@@ -338,8 +469,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                 warnings.append(warning)
             proposals, reasons = automatic_measurement_eligibility(
                 outlined, selected, chart.protocol, proposed, scale.pixels_per_cm, image)
-            reviews = {name: Review("AUTO") for name in proposals}
-            work = {"signature": state_signature, "proposals": proposals, "reviews": reviews,
+            work = {"signature": state_signature, "proposals": proposals, "reviews": {},
                     "reasons": reasons, "warnings": warnings, "named": named, "crop": crop,
                     "request_id": uuid4(), "saved_id": None}
             state.garment_auto_result = work
@@ -352,9 +482,15 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
         st.subheader("Automatic results")
         st.dataframe([{"Measurement": d.dimension_name.replace("_", " ").title(),
                        "Standard": f"{d.target_cm:g} ±{max(d.lower_tolerance_cm, d.upper_tolerance_cm):g} cm",
-                       "Actual": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
+                       "Pixels": f"{evidence[d.dimension_name]['actual_px']:.1f} px"
+                                 if evidence[d.dimension_name]["actual_px"] is not None else "Detection unavailable",
+                       "Actual cm": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
+                       "Difference": f"{d.signed_deviation_cm:+.2f} cm" if d.signed_deviation_cm is not None else "Unavailable",
                        "Status": d.status if d.actual_cm is not None else "INCOMPLETE",
-                       "Reason": work["reasons"].get(d.dimension_name, evidence[d.dimension_name]["reason"] or "")}
+                       "Reason": ("Physical calibration required to convert pixels to centimetres."
+                                  if evidence[d.dimension_name]["actual_px"] is not None
+                                  and scale.pixels_per_cm is None else
+                                  work["reasons"].get(d.dimension_name, evidence[d.dimension_name]["reason"] or ""))}
                       for d in decision.dimensions], hide_index=True, use_container_width=True)
         result_label = f"SIMULATED {decision.overall_status}" if scale.simulated else decision.overall_status
         st.write(f"Overall: **{result_label}**")

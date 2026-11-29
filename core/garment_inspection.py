@@ -16,6 +16,7 @@ from core.calibration_provenance import station_frame_compatible
 from core.decision_engine import evaluate_inspection
 from core.garment_charts import eligible_entries, suggest_size
 from core.garment_protocol import PROTOCOLS
+from core.calibration_target import TARGET_SOURCE
 from core.garment_vision import Outline, Proposal, measure_path, path_issue
 from core.image_processing import encode_png
 from core.measurement_models import CalibrationProfile
@@ -83,6 +84,7 @@ def check_scale(session, profile, *, frame_size, camera_id, source_type, same_fr
         "known-rectangle": ("rectangle", [profile.reference_width_cm, profile.reference_height_cm]),
         "calibration-grid": ("grid", [profile.reference_width_cm, profile.reference_height_cm]),
         "aruco": ("aruco", [profile.reference_width_cm, profile.reference_height_cm]),
+        TARGET_SOURCE: ("aruco", [profile.reference_width_cm, profile.reference_height_cm]),
     }
     evidence = reference_fields.get(profile.source)
     if (not evidence or profile.method != evidence[0] or not reference_confirmed
@@ -188,10 +190,22 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
         proposal = proposals.get(name, Proposal(()))
         review = reviews.get(name)
         visible = pom.view is None or pom.view == view
-        status = "UNREVIEWED" if proposal.points and visible else "MISSING"
+        status = ("UNAVAILABLE" if automatic_mode and not proposal.points and visible else
+                  "UNREVIEWED" if proposal.points and visible else "MISSING")
         reason = ((automatic_reasons or {}).get(name) or "Automatic geometry was not eligible for this POM.") if visible else f"{pom.view} view required."
         points, source, value, scores = (), "UNAVAILABLE", None, ()
-        if review and visible:
+        if automatic_mode and visible and proposal.evidence == "AUTOMATIC_GEOMETRY" and proposal.points:
+            issue = path_issue(proposal.points, pom, outline.mask)
+            if issue:
+                status, reason = "INVALID", issue
+            else:
+                points, scores = proposal.points, proposal.confidence
+                source, status = "AUTO", "AUTO_ELIGIBLE"
+                value = measure_path(points, scale.pixels_per_cm,
+                                     circumference=settings["basis"] == "double_flat")
+                reason = "" if value is not None else (
+                    scale.reason or "Physical calibration required for centimetre measurements.")
+        elif review and visible:
             if review.method == "AUTO" and proposal.points:
                 issue = proposal_review_issue(name, pom, proposal)
                 if issue:
@@ -238,7 +252,7 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
                                   else proposal.evidence)) if source != "UNAVAILABLE" else None,
             "proposed_landmarks": _landmarks(pom, proposal.points, "AUTO", "PROPOSED", proposal.confidence),
             "outline_guide_landmarks": {key: list(point) for key, point in proposal.guide_landmarks},
-            "landmarks": _landmarks(pom, points, review.method, status, scores) if points else [],
+            "landmarks": _landmarks(pom, points, source, status, scores) if points else [],
             "manual_offset_reference": ({"x": review.anchor[0], "y": review.anchor[1], "method": "MANUAL",
                                          "review_status": status, "confidence": None,
                                          "name": f"{name}_offset_reference"} if review and review.anchor else None),

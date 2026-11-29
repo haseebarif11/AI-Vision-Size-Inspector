@@ -37,7 +37,9 @@ def test_studio_requires_explicit_reference_confirmation_and_resets_new_frame(tm
     monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
 
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     app.session_state["page"] = "Measurement Studio"
     app.session_state["calibration_method"] = "Manual scale from known length"
     app.session_state["captured_bgr"] = np.full((120, 160, 3), 240, dtype=np.uint8)
@@ -80,7 +82,9 @@ def test_valid_manual_calibration_requires_confirmation_then_accepts(tmp_path, m
     factory = database_engine.sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     app.session_state["page"] = "Measurement Studio"
     app.session_state["calibration_method"] = "Manual scale from known length"
     app.session_state["captured_bgr"] = np.full((120, 160, 3), 240, dtype=np.uint8)
@@ -111,7 +115,9 @@ def test_streamlit_uploaded_image_change_clears_frame_bound_physical_calibration
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(engine))
 
     width, height = 320, 240
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     first = frame_identity("first-upload.png", "upload:first-upload.png", 1.0, width, height)
     profile = calibrate_two_point((10, 10), (210, 10), 10,
                                   camera_id="upload:first-upload.png", image_size=(width, height))
@@ -145,7 +151,9 @@ def test_upload_switch_never_reuses_first_image_calibration(tmp_path, monkeypatc
     monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(engine))
     width, height = 320, 240
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     image_a = frame_identity("shirt-a.png", "upload:shirt-a.png", 1.0, width, height)
     profile = calibrate_two_point((10, 10), (210, 10), 10,
                                   camera_id="upload:shirt-a.png", image_size=(width, height))
@@ -172,12 +180,14 @@ def test_upload_switch_never_reuses_first_image_calibration(tmp_path, monkeypatc
     engine.dispose()
 
 
-def test_review_shows_shirt_pixels_before_calibration_and_both_units_after(tmp_path, monkeypatch):
+def test_review_withholds_chest_without_approved_offset_and_preserves_manual_tools(tmp_path, monkeypatch):
     engine = build_engine(f"sqlite:///{(tmp_path / 'review-units.db').as_posix()}")
     init_db(engine)
     monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", database_engine.get_session_factory(engine))
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     app.session_state["captured_bgr"] = shirt_with_visible_joins(smooth_shoulders=True)
     app.session_state["source_name"] = "calibrated-shirt.png"
     app.session_state["camera_id"] = "sample"
@@ -192,10 +202,8 @@ def test_review_shows_shirt_pixels_before_calibration_and_both_units_after(tmp_p
         return next(table.value.set_index("Measurement") for table in app.dataframe
                     if "Measurement" in table.value and "Chest width" in table.value["Measurement"].values)
 
-    pixels = garment_rows().loc["Chest width", "Pixels"]
-    assert pixels.endswith(" px")
-    assert garment_rows().loc["Chest width", "Centimetres"] == "UNCALIBRATED"
-    assert any("no valid scale" in item.value for item in app.info)
+    assert garment_rows().loc["Chest width", "Method"] == "UNAVAILABLE"
+    assert garment_rows().loc["Chest width", "Pixels"] == "—"
 
     app.session_state["two_point_points"] = [(10.0, 20.0), (110.0, 20.0)]
     app.run(timeout=60)
@@ -206,8 +214,8 @@ def test_review_shows_shirt_pixels_before_calibration_and_both_units_after(tmp_p
     next(widget for widget in app.button if widget.label == "Validate two-point calibration").click().run(timeout=60)
     assert not app.exception
     rows = garment_rows()
-    assert rows.loc["Chest width", "Pixels"] == pixels
-    assert rows.loc["Chest width", "Centimetres"] == f"{float(pixels.removesuffix(' px')) / 10:.2f} cm"
+    assert rows.loc["Chest width", "Method"] == "UNAVAILABLE"
+    assert rows.loc["Chest width", "Centimetres"] == "—"
     for side in ("left", "right"):
         sleeve = rows.loc[f"Sleeve length ({side})"]
         assert sleeve["Method"] == "REVIEW_REQUIRED" and sleeve["Accepted"] == "No"
@@ -235,7 +243,9 @@ def test_studio_recalibrates_same_photo_from_three_to_twenty_centimetres(tmp_pat
     monkeypatch.setattr(database_engine, "_CURRENT_ENGINE", engine)
     monkeypatch.setattr(database_engine, "_SESSION_FACTORY", factory)
 
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     app.session_state["captured_bgr"] = separate_reference_scene()
     app.session_state["source_name"] = "scale-test.jpg"
     app.session_state["camera_id"] = "upload:scale-test.jpg"
@@ -290,7 +300,9 @@ def test_studio_requires_operator_to_calibrate_marker(tmp_path, monkeypatch, app
     gray[75-margin:75+side+margin, 45-margin:45+side+margin] = 255
     gray[75:75+side, 45:45+side] = marker
     cv2.rectangle(gray, (300, 120), (500, 210), 225, cv2.FILLED)
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     assert app.radio(key="page").value == "Measurement Studio"
     app.session_state["captured_bgr"] = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     app.session_state["source_name"] = "marker-test.png"
@@ -348,7 +360,9 @@ def test_two_point_distance_appears_after_second_click(tmp_path, monkeypatch, ca
     click = {}
     monkeypatch.setattr("ui.components._click", lambda image, key: click if key.startswith("distance_picker_") else None)
 
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     app.session_state["captured_bgr"] = np.full((120, 160, 3), 240, dtype=np.uint8)
     app.session_state["source_name"] = "distance.png"
     app.session_state["camera_id"] = "upload:distance.png"
@@ -407,7 +421,9 @@ def test_upload_measures_four_sided_sheet_immediately_and_clears_failed_replacem
         return upload
 
     monkeypatch.setattr(st, "file_uploader", file_uploader)
-    app = AppTest.from_file("app.py").run(timeout=60)
+    app = AppTest.from_file("app.py")
+    app.session_state["page"] = "Measurement Studio"
+    app.run(timeout=60)
     assert not app.exception
     bundle = app.session_state["inspection"]
     assert bundle.segmentation.object_count == 1

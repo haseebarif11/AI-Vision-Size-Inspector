@@ -10,7 +10,9 @@ import cv2
 import numpy as np
 
 from core.garment_measurement import estimate_garment
-from core.garment_outline import mask_rows, offset_span, row_span, trouser_paths, trouser_split
+from core.garment_outline import (mask_rows, offset_span, row_span, shirt_armhole_row as shirt_armholes,
+                                  shirt_body_length_span, shirt_chest_span, shirt_neckline_joins,
+                                  trouser_paths, trouser_split)
 from core.garment_protocol import POM, PROTOCOLS
 from core.geometry import touches_image_border
 from core.measurement_models import CalibrationProfile, SegmentationParams
@@ -261,31 +263,6 @@ def valid_mask(mask: np.ndarray | None, shape: tuple[int, int]) -> bool:
             and cv2.connectedComponents(binary, connectivity=8)[0] == 2)
 
 
-def shirt_armholes(rows):
-    """Recognize symmetric sleeve-to-torso outline junctions on an upright top."""
-    top, bottom = min(rows), max(rows)
-    height = bottom - top
-    if height < 35:
-        return None
-    torso = [runs[0] for y, runs in rows.items() if y > top + 0.55 * height and len(runs) == 1]
-    if len(torso) < height * 0.25:
-        return None
-    left, right = np.median(torso, axis=0)
-    width = right - left
-    if width < 20:
-        return None
-    sleeve = [y for y, runs in rows.items() if y < top + 0.55 * height
-              and runs[0][0] < left - 0.16 * width and runs[-1][1] > right + 0.16 * width]
-    if len(sleeve) < max(4, height * 0.08):
-        return None
-    start = max(sleeve) + 1
-    for y in range(start, min(bottom, start + max(5, int(height * 0.06)))):
-        runs = rows.get(y, [])
-        if len(runs) == 1 and abs(runs[0][0] - left) < 0.12 * width and abs(runs[0][1] - right) < 0.12 * width:
-            return y
-    return None
-
-
 def propose_landmarks(outline: Outline, category: str, view: str, protocol: dict,
                       scale: float | None, detector: LandmarkDetector | None = None):
     warnings = []
@@ -347,14 +324,13 @@ def automatic_measurement_eligibility(outline: Outline, category: str, protocol:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 12:
             return {}, {name: "Image is too blurred for automatic measurement." for name in protocol}
-    if scale is None or not math.isfinite(scale) or scale <= 0:
-        return {}, {name: "A valid scale is required before this measurement can be used." for name in protocol}
+    scale_valid = scale is not None and math.isfinite(scale) and scale > 0
 
     rows = mask_rows(outline.mask)
     permitted: set[str]
     if category == "SHIRT":
-        if shirt_armholes(rows) is None or _neck_notch(rows, shirt_armholes(rows),
-                row_span(rows, max(rows))) is None:
+        armhole = shirt_armholes(rows)
+        if armhole is None or shirt_neckline_joins(rows, armhole, row_span(rows, max(rows))) is None:
             return {}, {name: "Shirt shoulder, armhole, or neckline topology is ambiguous." for name in protocol}
         permitted = {"body_length", "chest_width", "body_waist_width", "bottom_hem_width"}
     elif category == "TROUSER":
@@ -368,8 +344,22 @@ def automatic_measurement_eligibility(outline: Outline, category: str, protocol:
     for name, settings in protocol.items():
         proposal = proposals.get(name)
         pom = PROTOCOLS[category][name]
-        if name not in permitted or pom.path or proposal is None:
+        if pom.offset and not scale_valid:
+            reasons[name] = "Physical calibration required to place the approved centimetre offset on the image."
+            continue
+        if name not in permitted or pom.path:
             reasons[name] = "This POM requires visible seam/landmark evidence that silhouette geometry cannot establish reliably."
+            continue
+        if proposal is None:
+            reasons[name] = {
+                "body_length": "The high shoulder beside the neckline and its corresponding hem point were not both detected.",
+                "chest_width": "Stable torso edges were not detected at the approved offset below the lower armhole.",
+                "body_waist_width": "Stable torso edges were not detected at the approved offset above the hem.",
+                "bottom_hem_width": "A stable pair of body hem endpoints was not detected.",
+                "flat_waist_width": "A stable waistband edge was not detected.",
+                "overall_length": "The top waistband and lowest hem endpoints were not both detected.",
+                "leg_opening_width": "A stable pair of leg opening endpoints was not detected.",
+            }.get(name, "Required automatic landmarks were not detected reliably.")
             continue
         if pom.offset and (settings.get("offset_cm") is None or settings["offset_cm"] <= 0):
             reasons[name] = "The approved protocol offset is missing or invalid."
@@ -382,8 +372,8 @@ def automatic_measurement_eligibility(outline: Outline, category: str, protocol:
                 reasons[name] = "Model landmark confidence is missing or below the automatic-use threshold."
                 continue
         issue = path_issue(proposal.points, pom, outline.mask)
-        value = measure_path(proposal.points, scale, circumference=settings.get("basis") == "double_flat")
-        if issue or value is None or not math.isfinite(value) or value <= 0:
+        value_px = measure_path(proposal.points, 1.0, circumference=settings.get("basis") == "double_flat")
+        if issue or value_px is None or not math.isfinite(value_px) or value_px <= 0:
             reasons[name] = issue or "The measured geometry is invalid."
             continue
         accepted[name] = Proposal(proposal.points, proposal.confidence, proposal.provider,
@@ -401,41 +391,21 @@ def _shirt_paths(rows, settings, scale):
     hem = next((span for y in range(bottom, max(armhole, bottom - 7), -1)
                 if (span := row_span(rows, y)) and sample
                 and span[1][0] - span[0][0] >= 0.9 * (sample[1][0] - sample[0][0])), None)
+    chest_offset_px = settings.get("chest_width", {}).get("offset_cm", 0) * scale if scale else 0
+    chest = shirt_chest_span(rows, armhole, chest_offset_px)
     paths = {
-        "chest_width": offset_span(rows, "chest_width", settings, scale, armhole),
+        "chest_width": chest,
         "body_waist_width": offset_span(rows, "body_waist_width", settings, scale, bottom, direction=-1),
         "bottom_hem_width": hem,
     }
     paths = {name: path for name, path in paths.items() if path and path[0][1] >= armhole}
-    neck = _neck_notch(rows, armhole, hem)
+    neck = shirt_neckline_joins(rows, armhole, hem)
     if neck:
         paths["neck_width"] = neck
-        # The shirt body-length POM starts at the left high-shoulder point
-        # beside the neck, not at the neckline centre.
-        shoulder_x = neck[0][0]
-        column = [y for y, runs in rows.items() if any(left <= shoulder_x <= right for left, right in runs)]
-        if column and max(column) > armhole:
-            paths["body_length"] = ((shoulder_x, min(column)), (shoulder_x, max(column)))
+        body_length = shirt_body_length_span(rows, armhole, hem)
+        if body_length:
+            paths["body_length"] = body_length
     return paths
-
-
-def _neck_notch(rows, armhole, hem):
-    """Suggest neckline edges only when the upper silhouette exposes a central notch."""
-    if hem is None:
-        return None
-    left, right = hem[0][0], hem[1][0]
-    center, width = (left + right) / 2, right - left
-    top = min(rows)
-    for y in range(top + 2, min(armhole, top + round(width * 0.15))):
-        runs = rows.get(y, [])
-        if len(runs) != 2:
-            continue
-        a, b = runs[0][1], runs[1][0]
-        if (a < center < b and 0.12 * width <= b - a <= 0.55 * width
-                and abs((a + b) / 2 - center) < width * 0.1
-                and any(len(rows.get(i, [])) == 1 for i in range(y + 4, armhole))):
-            return ((a, y), (b, y))
-    return None
 
 
 def path_issue(points: Path, pom: POM, mask: np.ndarray) -> str | None:

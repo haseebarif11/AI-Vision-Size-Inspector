@@ -57,6 +57,96 @@ def offset_span(rows, name, settings, scale, origin, *, leg=False, direction=1):
     return row_span(rows, origin + direction * round(amount), leg=leg)
 
 
+def shirt_armhole_row(rows):
+    """Find the symmetric sleeve-to-torso transition on a flat upright shirt."""
+    if not rows:
+        return None
+    top, bottom = min(rows), max(rows)
+    height = bottom - top
+    if height < 35:
+        return None
+    torso = [runs[0] for y, runs in rows.items() if y > top + 0.55 * height and len(runs) == 1]
+    if len(torso) < height * 0.25:
+        return None
+    left, right = np.median(torso, axis=0)
+    width = right - left
+    if width < 20:
+        return None
+    sleeve = [y for y, runs in rows.items() if y < top + 0.55 * height
+              and runs[0][0] < left - 0.16 * width and runs[-1][1] > right + 0.16 * width]
+    if len(sleeve) < max(4, height * 0.08):
+        return None
+    start = max(sleeve) + 1
+    for y in range(start, min(bottom, start + max(5, int(height * 0.06)))):
+        runs = rows.get(y, [])
+        if len(runs) == 1 and abs(runs[0][0] - left) < 0.12 * width and abs(runs[0][1] - right) < 0.12 * width:
+            return y
+    return None
+
+
+def shirt_neckline_joins(rows, armhole, hem):
+    """Find a central neckline notch with two visible shoulder-side joins."""
+    if not rows or not armhole or not hem:
+        return None
+    left, right = hem[0][0], hem[1][0]
+    center, width = (left + right) / 2, right - left
+    top = min(rows)
+    for y in range(top + 2, min(armhole, top + round(width * 0.15))):
+        runs = rows.get(y, [])
+        if len(runs) != 2:
+            continue
+        a, b = runs[0][1], runs[1][0]
+        if (a < center < b and 0.12 * width <= b - a <= 0.55 * width
+                and abs((a + b) / 2 - center) < width * 0.1
+                and any(len(rows.get(i, [])) == 1 for i in range(y + 4, armhole))):
+            return ((a, y), (b, y))
+    return None
+
+
+def shirt_body_length_span(rows, armhole, hem):
+    """Return the high-shoulder-to-hem vertical POM only when its notch is visible."""
+    joins = shirt_neckline_joins(rows, armhole, hem)
+    if not joins:
+        return None
+    shoulder_x = joins[0][0]
+    column = [y for y, runs in rows.items() if any(left <= shoulder_x <= right for left, right in runs)]
+    if not column:
+        return None
+    top_y, hem_y = min(column), max(column)
+    if top_y > min(rows) + max(4, round((max(rows) - min(rows)) * 0.12)) or hem_y <= armhole:
+        return None
+    return ((float(shoulder_x), float(top_y)), (float(shoulder_x), float(hem_y)))
+
+
+def shirt_chest_span(rows, armhole, offset_px):
+    """Locate only the configured offset below the armhole, on a torso-only row."""
+    if not rows or armhole is None or not np.isfinite(offset_px) or offset_px <= 0:
+        return None
+    top, bottom = min(rows), max(rows)
+    y = armhole + round(offset_px)
+    if y <= armhole or y >= top + 0.68 * (bottom - top):
+        return None
+    candidate = row_span(rows, y)
+    if candidate is None:
+        return None
+    torso_widths = [right - left for row, runs in rows.items()
+                    if armhole + 2 <= row <= top + 0.62 * (bottom - top) and len(runs) == 1
+                    for left, right in runs]
+    if not torso_widths:
+        return None
+    reference_width = float(np.median(torso_widths))
+    width = candidate[1][0] - candidate[0][0]
+    if not 0.55 * reference_width <= width <= 1.25 * reference_width:
+        return None
+    reference_centers = [((left + right) / 2) for row, runs in rows.items()
+                         if armhole + 2 <= row <= top + 0.62 * (bottom - top) and len(runs) == 1
+                         for left, right in runs]
+    center = float(np.median(reference_centers))
+    if abs((candidate[0][0] + candidate[1][0]) / 2 - center) > 0.15 * reference_width:
+        return None
+    return candidate
+
+
 def trouser_paths(rows, split, settings, scale):
     """Build paths on an upright trouser outline with an established leg split."""
     top, bottom = min(rows), max(rows)

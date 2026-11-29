@@ -18,9 +18,11 @@ from ui.pages import (
     render_station_setup,
 )
 from ui.studio import render_studio
+from ui.garment import render_automatic_garment_page
 from ui.styles import inject_css
 
 PAGES = [
+    "Automatic Garment Inspection",
     "Measurement Studio",
     "Inspection Station Setup",
     "Inspection History",
@@ -71,6 +73,8 @@ def main() -> None:
         st.session_state.remote_preview_active = False
     if page == "Measurement Studio":
         render_studio()
+    elif page == "Automatic Garment Inspection":
+        render_automatic_garment_page()
     elif page == "Inspection Station Setup":
         render_station_setup()
     elif page == "Product Catalog":

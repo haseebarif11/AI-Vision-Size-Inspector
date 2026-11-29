@@ -1,35 +1,36 @@
 # Automatic Garment Inspection Report
 
-Status: **Implementation in progress; not finalized.** The local Streamlit upload flow has not yet been demonstrated in a live browser session.
+Status: **Pixel-first automatic measurement implemented.** The live browser upload could not be completed in this session; the app's real Streamlit uploader path was exercised with an uploaded image in AppTest.
 
-## Workflow changes
+## Root cause
 
-- Renamed the garment tab to **Automatic Garment Inspection** and replaced point review with automatic evaluation, a result table, **Save Inspection**, and **Add Next Garment**.
-- Existing standards, sessions, calibration checks, SQLite records, report generation, and inspection history remain in use.
-- Simulation values continue to use an explicitly entered pixels-per-centimetre factor and are stored as simulated. Real centimetres still require eligible physical calibration.
-- The results record identifies the OpenCV topology-gated engine and lists eligible and withheld POMs. No bundled trained garment weights are present; the interface reports configured model availability instead of claiming trained AI is active.
-- Optional model scores below 0.65, invalid model scores, or missing per-point scores are withheld. OpenCV fallback produces no calibrated probability score; it uses explicit topology, image-quality, scale, and protocol gates instead.
+Automatic eligibility incorrectly required a valid scale before accepting any proposal. With no real calibration, the backend discarded usable silhouette endpoints before retaining pixel distances, so both geometry and calibration appeared to have failed. The UI then rendered only `Unavailable`. Shirt chest width has an additional physical dependency: the approved offset (for example, 2.5 cm below the armhole) cannot be mapped to an image row without a scale.
 
-## POMs currently eligible for automatic use
+## Changes
 
-OpenCV silhouette geometry can supply these POMs when the garment is upright, fully inside one clear outline, the required shape cues are present, the image passes the blur and resolution gates, and a valid real or simulated scale exists:
+- `core/garment_vision.py`: image, segmentation, single-object, confidence, topology, and path gates now assess pixel geometry independently of unit scale. A scale is required only to place centimeter-based offset POMs and convert to centimeters.
+- `core/garment_inspection.py`: accepted automatic endpoints retain pixel evidence when centimeter conversion is unavailable; physical decision evaluation remains uncalibrated and therefore INCOMPLETE. The app's printed 5 cm ArUco target is accepted through the reference validation path.
+- `core/garment_outline.py` and `core/garment_measurement.py`: shirt body length uses the visible high-shoulder point beside the neckline to the hem at that same x-coordinate. Shirt chest endpoints use a torso-only row at the approved armhole offset. No maximum-width substitute is used.
+- `ui/garment.py` and `app.py`: the default page is Automatic Garment Inspection. The results show pixels, actual centimeters, expected range, difference, status, and the reason a value is absent. Real mode without a scale retains available pixel evidence and clearly asks for physical calibration; simulation requires an explicit positive scale. The active standard persists when adding another garment and per-image calibration/proposals are reset for new uploads.
+- `tests/test_measurement.py`, `tests/test_garment_upgrade.py`, `tests/test_ui_calibration_safety.py`, and `tests/test_day2.py`: updated protocol expectations and added no-scale pixel, ArUco validation, and primary-uploader coverage. Older capture/review tools remain available outside the default page.
 
-- **Shirt:** body length, chest width, body waist width, bottom hem width.
-- **Trouser:** flat waist width, overall length, leg opening width.
+## Automatic eligibility
 
-Other POMs are withheld. In particular, silhouette contours do not establish garment seams, so shoulder/sleeve landmarks, trouser inseam/outseam seams, crotch/rise, hip, thigh, and knee POMs are not automatically accepted. Unsupported required POMs make the overall result INCOMPLETE.
+A pixel proposal is accepted only when the outline is a single connected garment, is fully inside the frame, meets resolution and blur thresholds, has sufficient model confidence when a model supplied it, matches the supported garment topology, has the required landmarks, and passes POM-specific path and region checks. Unsupported or ambiguous POMs remain unavailable.
+
+Supported contour POMs are shirt body length, chest width when its approved offset can be located, body waist width when its offset can be located, and bottom hem width; trouser flat waist width, overall length, and leg opening width. Shirt chest cannot be accurately placed in *pixels* without any known scale because its POM is defined using a centimeter offset. In that case the app reports that offset/calibration dependency, while retaining other valid pixel measurements. Physical centimeters require a verified real reference or station; simulation centimeters use only the entered simulated pixels/cm.
+
+No trained garment weights are bundled or active by default. OpenCV topology heuristics and the existing optional ONNX adapter are reported honestly. Representative factory data and independent dimensional accuracy validation are still needed before treating silhouette estimates as production-grade.
 
 ## Validation
 
-- Baseline suite before changes: **172 passed, 1 skipped, 1 failed**. The failure was an environment dependency check because `opencv-contrib-python-headless` is missing from the local environment.
-- Automatic geometry tests: **6 passed**, including shirt body/chest geometry, chest exclusion of sleeves, supported trouser geometry, missing-scale abstention, and automatic PASS/FAIL without manual points.
-- Garment upgrade tests after changes: **60 passed, 1 skipped**.
-- Full suite after updating the renamed-tab expectation, in the complete test environment: **176 passed, 1 skipped**.
-- Streamlit AppTest exercised automatic simulated results and confirmed stored measurement values and simulated provenance in a temporary SQLite database. These deterministic fixtures are software tests, not evidence of factory accuracy.
+- Baseline before Upgrade 9 changes: **176 passed, 1 skipped**.
+- Pixel-first and uploader focused tests: **7 passed** across no-scale real mode, simulated mode, physical calibration, shirt protocol geometry, and the primary-page uploaded-image flow.
+- Full suite after the changes: **180 passed, 1 skipped**.
+- Browser: the Streamlit server ran with an isolated SQLite file. The local browser connector was unavailable, and the existing Edge window rejected takeover while user input was active, so no live browser upload or save/report walkthrough is claimed.
 
-## Remaining demonstration and accuracy work
+## Known limits
 
-- Demonstrate an actual image selected through the Streamlit file uploader, inspect it, save it, and verify that same image's values and status in SQLite and its report.
-- Verify at least one supported trouser image through the same uploaded-image flow.
-- Run the requested real-calibration upload demonstration with a measured physical reference or verified fixed camera. The local app server could not be launched successfully in this environment, so the browser upload step is not verified yet.
-- Validate the geometric eligibility gates and dimensional error on representative real shirts and trousers. The current OpenCV heuristics are conservative shape rules, not a trained garment segmentation/keypoint model; folds, pose, perspective, fabric contrast, seam placement, and physical-reference placement can still limit accuracy.
+- A configured chest offset in centimetres cannot produce a valid chest row without pixels/cm. The system does not invent that conversion.
+- Contour-only detection does not establish sewn seams, cuffs, rise, crotch, inseam/outseam, hip, thigh, or knee points. Required unsupported dimensions correctly produce INCOMPLETE.
+- Folds, overlap, tilt/perspective, poor contrast, blur, clipping, and reference placement may prevent eligibility or affect accuracy. Simulation is not physical verification.

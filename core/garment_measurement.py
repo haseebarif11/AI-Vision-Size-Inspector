@@ -15,7 +15,8 @@ import cv2
 import numpy as np
 
 from core.errors import VisionError
-from core.garment_outline import row_span, trouser_paths
+from core.garment_outline import (mask_rows, row_span, shirt_armhole_row, shirt_body_length_span,
+                                  shirt_chest_span, trouser_paths)
 from core.geometry import euclidean
 from core.measurement_models import UNCALIBRATED_BANNER, CalibrationProfile, Measurement, MeasurementMethod
 
@@ -156,8 +157,9 @@ def estimate_garment(
     calibration: CalibrationProfile | None,
     *,
     segmentation_reliable: bool,
+    chest_offset_cm: float | None = None,
 ) -> list[Measurement]:
-    """Estimate landmarks from the mask. Unreliable masks produce UNAVAILABLE."""
+    """Estimate protocol landmarks from a shirt mask; unsupported POMs abstain."""
 
     if not segmentation_reliable:
         return empty_garment(
@@ -177,6 +179,7 @@ def estimate_garment(
         )
 
     rows = _row_profile(mask)
+    profile_rows = mask_rows(mask)
     if len(rows) < 20:
         return empty_garment("The outline is too small to place garment landmarks reliably.")
 
@@ -187,6 +190,7 @@ def estimate_garment(
     if torso is None:
         return empty_garment("The lower torso could not be separated from the sleeves.")
     torso_left, torso_right, torso_width = torso
+    center = round((torso_left + torso_right) / 2)
 
     sleeve_rows = [
         row
@@ -199,37 +203,58 @@ def estimate_garment(
     measurements = {key: _unavailable(key, label, "This landmark could not be determined from the outline.")
                     for key, label in GARMENT_FIELDS}
 
-    chest_row = _chest_row(mask, rows, sleeve_rows, torso_left, torso_right, height)
-    if chest_row is not None:
-        measurements["chest_width"] = _width_at(
-            "chest_width", chest_row, calibration,
-            "Approximate upper torso width just below the underarms. Use manual points for the approved offset.",
+    guide_chest_row = _chest_row(mask, rows, sleeve_rows, torso_left, torso_right, height)
+    armhole = shirt_armhole_row(profile_rows)
+    pixels_per_cm = (calibration.pixels_per_cm if calibration and calibration.valid
+                     and calibration.pixels_per_cm and math.isfinite(calibration.pixels_per_cm)
+                     and calibration.pixels_per_cm > 0 else None)
+    chest_span = (shirt_chest_span(profile_rows, armhole, float(chest_offset_cm) * pixels_per_cm)
+                  if chest_offset_cm is not None and math.isfinite(float(chest_offset_cm))
+                  and chest_offset_cm > 0 and pixels_per_cm else None)
+    if chest_span is not None:
+        measurements["chest_width"] = _from_points(
+            "chest_width", "Chest width", *chest_span, MeasurementMethod.AUTO.value,
+            approximate=True,
+            note=f"Torso-only row exactly {float(chest_offset_cm):g} cm below the identified armhole.",
+            calibration=calibration, valid=True,
         )
     else:
         measurements["chest_width"] = _unavailable(
             "chest_width", "Chest width",
-            "The torso edges immediately below the sleeves were unclear. Mark chest endpoints manually.",
+            "The approved chest offset or clear torso boundaries at that offset are unavailable. No generic chest row was substituted.",
         )
 
-    center = (torso_left + torso_right) / 2.0
-    span = max(4.0, 0.18 * torso_width)
-    top = _extreme_y(mask, center, span, top=True)
-    bottom = _extreme_y(mask, center, span, top=False)
-    if top is not None and bottom is not None and bottom - top > 0.45 * torso_width:
+    bottom = max(profile_rows) if profile_rows else None
+    hem_reference = row_span(profile_rows, max(profile_rows)) if profile_rows else None
+    hem = None
+    if bottom is not None and hem_reference is not None:
+        hem_width = hem_reference[1][0] - hem_reference[0][0]
+        stop = max(armhole if armhole is not None else bottom, bottom - 7)
+        for y in range(bottom, stop - 1, -1):
+            candidate = row_span(profile_rows, y)
+            if candidate and candidate[1][0] - candidate[0][0] >= 0.9 * hem_width:
+                hem = candidate
+                break
+    body_span = shirt_body_length_span(profile_rows, armhole, hem)
+    if body_span is not None and math.dist(*body_span) > 0.45 * torso_width:
         measurements["body_length"] = _from_points(
             "body_length",
             "Body length",
-            (center, float(top)),
-            (center, float(bottom)),
+            *body_span,
             MeasurementMethod.AUTO.value,
             approximate=True,
-            note="Vertical extent along the torso centre. Approximate, because a flat photo has no side-seam landmark.",
+            note="Vertical protocol span from the visible high shoulder point beside the neckline to the hem at the same image x-coordinate.",
             calibration=calibration,
             valid=True,
         )
+    else:
+        measurements["body_length"] = _unavailable(
+            "body_length", "Body length",
+            "The high shoulder beside the neckline and its corresponding hem point could not both be identified.",
+        )
 
     polygon = cv2.approxPolyDP(contour, max(1.5, height * 0.008), True).reshape(-1, 2)
-    shoulders = _shoulder_outline_points(mask, polygon, y0, chest_row, torso_left, torso_right, height)
+    shoulders = _shoulder_outline_points(mask, polygon, y0, guide_chest_row, torso_left, torso_right, height)
     if all(shoulders) and abs(shoulders[0][1] - shoulders[1][1]) <= 0.10 * height:
         measurements["shoulder_width"] = _from_points(
             "shoulder_width", "Shoulder width", *shoulders, MeasurementMethod.AUTO.value,
@@ -270,7 +295,7 @@ def estimate_garment(
     neck = _neck_width(mask, rows, center, torso_width)
     if neck is not None:
         measurements["neck"] = neck_measurement(neck, calibration)
-    waist = _waist(mask, rows, chest_row, calibration)
+    waist = _waist(mask, rows, guide_chest_row, calibration)
     if waist is not None:
         measurements["waist"] = waist
 

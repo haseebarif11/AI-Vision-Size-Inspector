@@ -179,7 +179,8 @@ def test_shirt_landmarks_are_not_the_outer_bounding_box():
     result = segment(image, crisp_params())
     assert result.accuracy_claim is True, result.message
     profile = calibrate_two_point((0, 0), (100, 0), 10.0, image_size=(image.shape[1], image.shape[0]))
-    garment = estimate_garment(result.mask, result.contour, profile, segmentation_reliable=True)
+    garment = estimate_garment(result.mask, result.contour, profile, segmentation_reliable=True,
+                               chest_offset_cm=2.5)
     by_name = {item.name: item for item in garment}
     chest = by_name["chest_width"]
     assert chest.method == "AUTO"
@@ -188,7 +189,7 @@ def test_shirt_landmarks_are_not_the_outer_bounding_box():
     _x, _y, outer_w, _h = axis_aligned_box(result.contour)
     assert chest.value_px < outer_w * 0.7
     assert "bounding-box" in chest.quality_note.lower() or "torso" in chest.quality_note.lower()
-    assert by_name["body_length"].method == "AUTO"
+    assert by_name["body_length"].method == "UNAVAILABLE"
     assert by_name["shoulder_width"].method == "UNAVAILABLE"
     assert by_name["sleeve_length_left"].method == "REVIEW_REQUIRED"
     assert by_name["sleeve_length_right"].method == "REVIEW_REQUIRED"
@@ -206,7 +207,7 @@ def test_shirt_width_lines_use_neck_shoulders_upper_chest_and_lower_waist():
     assert segmented.accuracy_claim
     scale = calibrate_two_point((10, 10), (110, 10), 10, image_size=(450, 400))
     measurements = {item.name: item for item in estimate_garment(
-        segmented.mask, segmented.contour, scale, segmentation_reliable=True)}
+        segmented.mask, segmented.contour, scale, segmentation_reliable=True, chest_offset_cm=2.5)}
     shoulder = measurements["shoulder_width"]
     chest = measurements["chest_width"]
     waist = measurements["waist"]
@@ -217,7 +218,9 @@ def test_shirt_width_lines_use_neck_shoulders_upper_chest_and_lower_waist():
     assert all(72 <= point[1] <= 77 for point in neck.points)
     for measured, expected in zip(shoulder.points, [(150, 82), (300, 82)]):
         assert measured == pytest.approx(expected, abs=4)
-    assert all(150 <= point[1] < 175 for point in chest.points)
+    from core.garment_outline import mask_rows, shirt_armhole_row
+    armhole = shirt_armhole_row(mask_rows(segmented.mask))
+    assert all(point[1] == armhole + 25 for point in chest.points)
     assert all(243 <= point[1] < 285 for point in waist.points)
     assert chest.value_px > waist.value_px
 
