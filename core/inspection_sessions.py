@@ -26,7 +26,7 @@ def _eligible_chart(session: Session, chart: GarmentChart) -> GarmentChart:
 def reset_garment_transients(state: MutableMapping) -> None:
     """Clear image/manual state while preserving session and verified station setup."""
     for key in ("captured_bgr", "working_bgr", "garment_outline_cache", "garment_analyzed_frame",
-                "calibration", "manual_measurements", "garment_review", "capture_timestamp",
+                "calibration", "manual_measurements", "garment_review", "garment_auto_result", "capture_timestamp",
                 "source_name", "camera_id", "capture_source_type", "calibration_source_type",
                 "manual_calibration_frame"):
         state.pop(key, None)

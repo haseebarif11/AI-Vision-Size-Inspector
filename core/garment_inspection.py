@@ -136,6 +136,8 @@ class ModelReviewEvidence:
 
 
 def proposal_review_issue(name, pom, proposal):
+    if proposal.evidence == "AUTOMATIC_GEOMETRY":
+        return None
     if pom.path:
         return "Trace and confirm the actual visible sewn seam. Outline guides cannot establish seam length."
     if proposal.evidence == "CONTOUR" and name.startswith("sleeve_length_"):
@@ -169,9 +171,10 @@ def _landmarks(pom, points, method, status, confidence=()):
 
 
 def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScale, proposals,
-                     reviews, *, flat_confirmed, entries, model_review: ModelReviewEvidence | None = None):
-    if outline.mask is None or not flat_confirmed:
-        raise ValueError("A single accepted outline and a confirmed flat, unobstructed garment are required.")
+                     reviews, *, flat_confirmed, entries, model_review: ModelReviewEvidence | None = None,
+                     automatic_reasons: dict[str, str] | None = None, automatic_mode=False):
+    if outline.mask is None or (not flat_confirmed and not automatic_mode):
+        raise ValueError("A single accepted outline and a flat garment are required.")
     if view not in {"Front", "Back"} or declared not in entries:
         raise ValueError("Select the visible side and an eligible declared SKU.")
     if model_review is not None and model_review.category != chart.category:
@@ -186,7 +189,7 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
         review = reviews.get(name)
         visible = pom.view is None or pom.view == view
         status = "UNREVIEWED" if proposal.points and visible else "MISSING"
-        reason = "Review the proposed points or enter them manually." if visible else f"{pom.view} view required."
+        reason = ((automatic_reasons or {}).get(name) or "Automatic geometry was not eligible for this POM.") if visible else f"{pom.view} view required."
         points, source, value, scores = (), "UNAVAILABLE", None, ()
         if review and visible:
             if review.method == "AUTO" and proposal.points:
@@ -208,7 +211,8 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
                 issue = path_issue(points, pom, outline.mask)
                 if not issue and pom.offset and review.method == "MANUAL":
                     issue = _manual_offset_issue(name, review, scale, settings, outline.mask)
-                if not issue and pom.offset and review.method == "AUTO" and proposal.evidence != "CONTOUR":
+                if (not issue and pom.offset and review.method == "AUTO"
+                        and proposal.evidence not in {"CONTOUR", "AUTOMATIC_GEOMETRY"}):
                     issue = _manual_offset_issue(name, Review("AUTO", points, proposal.reference), scale, settings,
                                                  outline.mask)
                 if issue:
@@ -217,6 +221,8 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
                     value = measure_path(points, scale.pixels_per_cm, circumference=settings["basis"] == "double_flat")
                     source = review.method
                     reason = scale.reason if value is None else ""
+        elif not scale.pixels_per_cm and visible:
+            reason = scale.reason or "A valid physical or simulated scale is required."
         values[name] = value
         sources[name] = source
         evidence[name] = {
@@ -309,7 +315,7 @@ def garment_overlay(outline: Outline, chart_category, decision, evidence, scale,
 def save_garment(session, *, chart, declared, original, outline, view, scale, proposals, reviews,
                  flat_confirmed, operator, batch, source, camera_id, source_type, captured_at,
                  request_id: UUID, corrections=(), category_method="MANUAL", warnings=(), model_review=None,
-                 inspection_session_id=None):
+                 inspection_session_id=None, automatic_reasons=None, automatic_mode=False):
     if not operator.strip():
         raise ValueError("Enter the inspection operator.")
     # A saved garment must belong to a durable active session and its pinned standard.
@@ -330,7 +336,8 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
     if not entries or not any(item.id == declared.id for item in entries):
         raise ValueError("The selected standard or size entry is no longer eligible.")
     decision, match, poms = evaluate_garment(chart, declared, outline, view, scale, proposals, reviews,
-                                            flat_confirmed=flat_confirmed, entries=entries, model_review=model_review)
+                                            flat_confirmed=flat_confirmed, entries=entries, model_review=model_review,
+                                            automatic_reasons=automatic_reasons, automatic_mode=automatic_mode)
     reasons = [*decision.failure_reasons, *decision.incomplete_reasons]
     overlay = garment_overlay(outline, chart.category, decision, poms, scale,
                               named=model_review.landmarks if model_review else None)
@@ -361,10 +368,21 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
         "measurement_mode": "SIMULATION" if scale.simulated else "REAL",
         "simulated_pixels_per_cm": scale.pixels_per_cm if scale.simulated else None,
         "detected_category": outline.category, "segmentation_version": outline.version,
-        "flat_layout_confirmed": flat_confirmed, "calibration_verification": scale.status,
+        "flat_layout_confirmed": flat_confirmed, "automatic_mode": automatic_mode,
+        "calibration_verification": scale.status,
         "calibration_reason": scale.reason, "station_profile_version": scale.station_profile_version,
         "coordinate_space": "rectified_image_px" if scale.profile and scale.profile.perspective_corrected else "source_image_px",
         "measurements": poms, "corrections": list(corrections), "decision_reasons": reasons,
+        "automatic_measurement": {
+            "engine": "opencv-topology-gated-v1",
+            "model_weights_loaded": bool(model_review and model_review.landmark_provider),
+            "model_score_threshold": 0.65,
+            "opencv_probability_score": None,
+            "eligibility_checks": ["one_complete_connected_silhouette", "minimum_100px_frame_edge",
+                                   "minimum_1_5_percent_foreground", "laplacian_blur_variance_at_least_12",
+                                   "category_specific_topology", "eligible_scale", "protocol_and_path_validity"],
+            "eligible_poms": sorted(proposals), "withheld_poms": automatic_reasons or {},
+        },
         "warnings": [*outline.warnings, *warnings], "overall_status": decision.overall_status,
         "display_status": (f"SIMULATED {decision.overall_status}" if scale.simulated else
                            f"TEST {decision.overall_status}" if chart.metadata_snapshot.get("standard_mode") == "OPERATOR_DEFINED"

@@ -25,7 +25,8 @@ from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, e
                                      proposal_review_issue, save_garment, simulated_garment_scale)
 from core.garment_models import configured_models
 from core.garment_protocol import PROTOCOLS
-from core.garment_vision import assemble_model_proposals, detect_outline, propose_landmarks
+from core.garment_vision import (assemble_model_proposals, automatic_measurement_eligibility,
+                                 detect_outline, propose_landmarks)
 from core.reporting import generate_inspection_pdf, generate_session_pdf
 from database.engine import get_db_session
 from database.models import GarmentChart, GarmentInspectionEvidence, Inspection, InspectionMeasurement, InspectionSession
@@ -195,7 +196,7 @@ def _render_create_standard_form():
 
 
 def render_garment_inspection(image, identity, params, *, mask_detector=None, landmark_detector=None):
-    st.title("Simple Garment Inspection")
+    st.title("Automatic Garment Inspection")
     st.caption("Enter real garment targets or choose an existing chart. Size labels never create assumed dimensions.")
     with st.expander("Advanced Settings · Import and approve production standards"):
         render_garment_charts()
@@ -203,7 +204,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
         _render_quick_test_standard()
     _render_session_controls()
     if image is None:
-        st.info("Choose or resume a session, then add one garment image in Capture and calibrate it.")
+        st.info("Choose or resume a session, upload one garment image in Capture, then inspect it automatically.")
         return
     state = st.session_state
     active_session_id = state.get("garment_session_id")
@@ -236,7 +237,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
     frame_key = hashlib.sha256(repr((identity, mode, profile)).encode()).hexdigest()
     station_id = state.get("station_id")
     station_profile_id = state.get("station_calibration_profile_id")
-    if st.button("Measure and Evaluate", key="garment_analyze", type="primary"):
+    if st.button("Automatically Inspect", key="garment_analyze", type="primary"):
         state.garment_analyzed_frame = frame_key
         state.garment_outline_cache = None
     if state.get("garment_analyzed_frame") != frame_key:
@@ -267,12 +268,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
             if scale.pixels_per_cm is None:
                 st.caption(f"{scale.status} · No eligible pixels/cm scale · {scale.reason}")
                 if mode == "REAL MEASUREMENT":
-                    st.info(
-                        "No known-length reference is calibrated for this image. Confirm the measurement endpoints "
-                        "to see their pixel distance; centimetres and PASS/FAIL remain unavailable until you "
-                        "calibrate this same image with a physically measured reference. For a demo only, choose "
-                        "SIMULATION and enter an explicit pixels/cm factor; the result will be labeled simulated."
-                    )
+                    st.info("Physical results need a valid reference measured on this image or a verified fixed-camera calibration. Without one, this inspection will be INCOMPLETE.")
             else:
                 unit = "simulated px/cm" if scale.simulated else "px/cm"
                 source_label = scale.profile.source if scale.profile else "unknown source"
@@ -301,28 +297,15 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
             score = f" · model score {prediction.score:.2f}" if prediction.score is not None else ""
             st.caption(f"Model label: {prediction.subtype or 'unavailable'}{score} · {prediction.reason or 'Confirm the category below.'}")
         elif detected is None:
-            st.warning("Category unavailable. Select it manually after reviewing the outline.")
+            st.caption("No garment category model is installed. Select the correct type below.")
         else:
-            st.caption(f"Outline suggests {detected.lower()} · contour heuristic")
-        selected = st.selectbox("Garment category", ["Select category", *PROTOCOLS],
-                                index=0 if detected is None else 1 + list(PROTOCOLS).index(detected),
+            st.caption(f"OpenCV shape heuristic: {detected}. No trained garment model is installed unless shown above.")
+        selected = st.selectbox("Garment type", list(PROTOCOLS),
+                                index=list(PROTOCOLS).index(detected) if detected in PROTOCOLS else 0,
                                 key=f"garment_category_{inference_key}")
-        if selected == "Select category":
-            show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
-            return
-        correction_reason = ""
-        if detected and selected != detected:
-            st.warning("The selected category differs from the suggestion. Record the correction after checking the image.")
-            correction_reason = st.text_input("Category correction reason", max_chars=256,
-                                              key=f"garment_class_override_{inference_key}_{selected}").strip()
-            if not correction_reason:
-                show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
-                return
-        category_method = ("OPERATOR_OVERRIDE" if correction_reason else "MODEL_CONFIRMED" if prediction and detected
-                           else "CONTOUR_CONFIRMED" if detected else "MANUAL")
-        view = st.radio("Visible side", ["Front", "Back"], horizontal=True, key=f"garment_view_{frame_key}")
-        flat = st.checkbox(f"I confirmed the {selected.lower()} category and one fully visible garment, laid flat and upright, with no folds, twists or occlusions.",
-                           key=f"garment_lay_{inference_key}_{selected}_{view}")
+        category_method = "OPERATOR_SELECTED"
+        correction_reason = "Operator selected garment category." if detected and selected != detected else ""
+        view = "Front"
         charts = list(session.scalars(select(GarmentChart).where(
             GarmentChart.category == selected).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
         eligible = {chart.id: entries for chart in charts if (entries := eligible_entries(chart))}
@@ -342,33 +325,64 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
         available = {entry.id: entry for entry in eligible[chart_id]}
         declared_id = st.selectbox("Declared size / SKU", list(available), key="garment_declared",
                                    format_func=lambda item: f"{available[item].size} · {available[item].sku}")
-        if not flat:
-            show_bgr(garment_overlay(outlined, "", None, {}, scale), "Review the garment outline")
-            return
         declared = available[declared_id]
-        state_signature = hashlib.sha256(repr((inspection_key, selected, chart_id, declared_id, view, flat)).encode()).hexdigest()
-        work = state.get("garment_review")
+        state_signature = hashlib.sha256(repr((inspection_key, selected, chart_id, declared_id, view)).encode()).hexdigest()
+        work = state.get("garment_auto_result")
         if work is None or work["signature"] != state_signature:
-            for key in list(state.keys()):
-                if key.startswith("garment_mark_"):
-                    del state[key]
-            proposals, warnings = propose_landmarks(outlined, selected, view, chart.protocol, scale.pixels_per_cm,
-                                                    detector=landmark_detector)
-            detected_proposals, named, crop, warning = assemble_model_proposals(
+            proposed, warnings = propose_landmarks(outlined, selected, view, chart.protocol,
+                                                   scale.pixels_per_cm, detector=landmark_detector)
+            model_proposed, named, crop, warning = assemble_model_proposals(
                 outlined, selected, chart.protocol, scale.pixels_per_cm, models.landmarks, view=view)
-            proposals.update(detected_proposals)
+            proposed.update(model_proposed)
             if warning:
                 warnings.append(warning)
-            work = {"signature": state_signature, "proposals": proposals, "warnings": warnings, "reviews": {},
-                    "named": named, "crop": crop, "events": [], "request_id": uuid4(), "saved_id": None}
-            state.garment_review = work
+            proposals, reasons = automatic_measurement_eligibility(
+                outlined, selected, chart.protocol, proposed, scale.pixels_per_cm, image)
+            reviews = {name: Review("AUTO") for name in proposals}
+            work = {"signature": state_signature, "proposals": proposals, "reviews": reviews,
+                    "reasons": reasons, "warnings": warnings, "named": named, "crop": crop,
+                    "request_id": uuid4(), "saved_id": None}
+            state.garment_auto_result = work
         model_review = ModelReviewEvidence(selected, correction_reason, work["named"], work["crop"],
                                            getattr(models.landmarks, "version", None), models.revision)
-        _review_and_save(session, image, identity, source_type, chart, declared, list(available.values()),
-                         outlined, view, scale, work, category_method, model_review,
-                         session_record.id if session_record else None,
-                         session_record.batch_number if session_record else None,
-                         session_record.operator_name if session_record else None)
+        decision, match, evidence = evaluate_garment(
+            chart, declared, outlined, view, scale, work["proposals"], work["reviews"], flat_confirmed=False,
+            entries=list(available.values()), model_review=model_review, automatic_reasons=work["reasons"],
+            automatic_mode=True)
+        st.subheader("Automatic results")
+        st.dataframe([{"Measurement": d.dimension_name.replace("_", " ").title(),
+                       "Standard": f"{d.target_cm:g} ±{max(d.lower_tolerance_cm, d.upper_tolerance_cm):g} cm",
+                       "Actual": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
+                       "Status": d.status if d.actual_cm is not None else "INCOMPLETE",
+                       "Reason": work["reasons"].get(d.dimension_name, evidence[d.dimension_name]["reason"] or "")}
+                      for d in decision.dimensions], hide_index=True, use_container_width=True)
+        result_label = f"SIMULATED {decision.overall_status}" if scale.simulated else decision.overall_status
+        st.write(f"Overall: **{result_label}**")
+        show_bgr(garment_overlay(outlined, selected, decision, evidence, scale), "Automatically measured garment")
+        if not work["saved_id"] and st.button("Save Inspection", type="primary", key="save_automatic_garment"):
+            captured = state.get("capture_timestamp")
+            try:
+                record = save_garment(session, chart=chart, declared=declared, original=image,
+                    outline=outlined, view=view, scale=scale, proposals=work["proposals"], reviews=work["reviews"],
+                    flat_confirmed=False, automatic_mode=True,
+                    operator=(session_record.operator_name or "Operator"),
+                    batch=session_record.batch_number or "", source=source or "upload", camera_id=camera_id,
+                    source_type=source_type, captured_at=datetime.fromtimestamp(captured, timezone.utc) if captured else None,
+                    request_id=work["request_id"], category_method=category_method,
+                    warnings=work["warnings"], model_review=model_review, inspection_session_id=session_record.id,
+                    automatic_reasons=work["reasons"])
+            except (ValueError, RepositoryError, OSError, IntegrityError, VisionError) as exc:
+                st.error(str(exc))
+            else:
+                work["saved_id"] = record.id
+                st.rerun()
+        if work["saved_id"]:
+            st.success("Inspection saved.")
+        if st.button("Add Next Garment", key="add_next_automatic_garment"):
+            state.garment_clear_upload = True
+            state.capture_generation = state.get("capture_generation", 0) + 1
+            state.garment_reset_pending = True
+            st.rerun()
 
 
 def _render_quick_test_standard():
@@ -378,9 +392,11 @@ def _render_quick_test_standard():
         category = st.selectbox("Garment type", list(PROTOCOLS), key="quick_standard_category")
         size_options = ["S", "M", "L", "XL"] if category == "SHIRT" else ["28", "30", "32", "34", "36", "38", "40", "42"]
         size = st.selectbox("Size", size_options, key="quick_standard_size")
+        defaults = ( ["body_length", "chest_width"] if category == "SHIRT" else
+                     ["flat_waist_width", "overall_length"] )
         names = st.multiselect("Measurements to include", list(PROTOCOLS[category]),
                                format_func=lambda name: name.replace("_", " ").title(),
-                               default=list(PROTOCOLS[category])[:2], key=f"quick_dimensions_{category}")
+                               default=defaults, key=f"quick_dimensions_{category}")
         common = st.number_input("Common tolerance ± (cm)", min_value=0.0, value=1.0, step=0.1,
                                  key="quick_common_tolerance")
         advanced = st.checkbox("Advanced Settings · per-measurement tolerance and protocol", key="quick_advanced")

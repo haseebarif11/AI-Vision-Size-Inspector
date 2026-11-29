@@ -18,6 +18,7 @@ from core.pipeline import _measurement_mask, inspect_frame, prepare_working_imag
 
 Point = tuple[float, float]
 Path = tuple[Point, ...]
+MIN_MODEL_GEOMETRY_SCORE = 0.65
 
 
 @dataclass(frozen=True)
@@ -323,6 +324,71 @@ def propose_landmarks(outline: Outline, category: str, view: str, protocol: dict
         except Exception:
             warnings.append("Landmark model unavailable. Review OpenCV proposals or mark the points manually.")
     return proposals, warnings
+
+
+def automatic_measurement_eligibility(outline: Outline, category: str, protocol: dict,
+                                      proposals: dict[str, Proposal], scale: float | None,
+                                      image: np.ndarray | None = None) -> tuple[dict[str, Proposal], dict[str, str]]:
+    """Allow only silhouette POMs with explicit topology and image/scale gates.
+
+    This OpenCV path does not claim trained landmark detection. Seam-based POMs
+    and dimensions with ambiguous anchors remain unavailable.
+    """
+    reasons: dict[str, str] = {}
+    if outline.mask is None or not valid_mask(outline.mask, outline.mask.shape):
+        return {}, {name: "A single complete garment silhouette was not established." for name in protocol}
+    if outline.instance_score is not None and (
+            not math.isfinite(outline.instance_score) or outline.instance_score < MIN_MODEL_GEOMETRY_SCORE):
+        return {}, {name: "Garment detection confidence is below the automatic-use threshold." for name in protocol}
+    height, width = outline.mask.shape
+    if min(height, width) < 100 or np.count_nonzero(outline.mask) < 0.015 * height * width:
+        return {}, {name: "Image resolution or garment size is too low for automatic measurement." for name in protocol}
+    if image is not None:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 12:
+            return {}, {name: "Image is too blurred for automatic measurement." for name in protocol}
+    if scale is None or not math.isfinite(scale) or scale <= 0:
+        return {}, {name: "A valid scale is required before this measurement can be used." for name in protocol}
+
+    rows = mask_rows(outline.mask)
+    permitted: set[str]
+    if category == "SHIRT":
+        if shirt_armholes(rows) is None or _neck_notch(rows, shirt_armholes(rows),
+                row_span(rows, max(rows))) is None:
+            return {}, {name: "Shirt shoulder, armhole, or neckline topology is ambiguous." for name in protocol}
+        permitted = {"body_length", "chest_width", "body_waist_width", "bottom_hem_width"}
+    elif category == "TROUSER":
+        if trouser_split(rows) is None:
+            return {}, {name: "Two distinct trouser legs and waistband topology were not established." for name in protocol}
+        permitted = {"flat_waist_width", "overall_length", "leg_opening_width"}
+    else:
+        return {}, {name: "Unsupported garment category." for name in protocol}
+
+    accepted: dict[str, Proposal] = {}
+    for name, settings in protocol.items():
+        proposal = proposals.get(name)
+        pom = PROTOCOLS[category][name]
+        if name not in permitted or pom.path or proposal is None:
+            reasons[name] = "This POM requires visible seam/landmark evidence that silhouette geometry cannot establish reliably."
+            continue
+        if pom.offset and (settings.get("offset_cm") is None or settings["offset_cm"] <= 0):
+            reasons[name] = "The approved protocol offset is missing or invalid."
+            continue
+        if proposal.provider != "opencv-outline-v1":
+            scores = proposal.confidence
+            if (not scores or len(scores) != len(proposal.points)
+                    or any(score is None or not math.isfinite(score)
+                           or score < MIN_MODEL_GEOMETRY_SCORE for score in scores)):
+                reasons[name] = "Model landmark confidence is missing or below the automatic-use threshold."
+                continue
+        issue = path_issue(proposal.points, pom, outline.mask)
+        value = measure_path(proposal.points, scale, circumference=settings.get("basis") == "double_flat")
+        if issue or value is None or not math.isfinite(value) or value <= 0:
+            reasons[name] = issue or "The measured geometry is invalid."
+            continue
+        accepted[name] = Proposal(proposal.points, proposal.confidence, proposal.provider,
+                                  "AUTOMATIC_GEOMETRY", proposal.reference, proposal.guide_landmarks)
+    return accepted, reasons
 
 
 def _shirt_paths(rows, settings, scale):
