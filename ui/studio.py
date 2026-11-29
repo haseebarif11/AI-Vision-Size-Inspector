@@ -46,7 +46,7 @@ def render_studio() -> None:
     st.title("Measurement studio")
     st.caption("Add a photo to measure an object or the distance between two points.")
     capture, calibrate, measure_tab, review, garment_tab = st.tabs(
-        ["Capture", "Calibrate", "Measure", "Review & export", "Automatic Garment Inspection"]
+        ["Capture", "Calibrate", "Measure", "Review & export", "Advanced manual review"]
     )
     with capture:
         capture_result = _capture_tab()

@@ -394,8 +394,11 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                                 else identity == state.get("manual_calibration_frame")),
                     station_id=station_id, station_profile_id=station_profile_id)
             if scale.pixels_per_cm is None:
-                st.warning(f"Physical calibration required · {state.get('automatic_calibration_reason', scale.reason)} "
-                           "Pixel measurements are still calculated when landmarks are eligible.")
+                if scale.simulated:
+                    st.warning("Enter a positive simulated pixels/cm value to calculate simulated centimeters. Pixel estimates remain available.")
+                else:
+                    st.warning(f"Physical calibration required · {state.get('automatic_calibration_reason', scale.reason)} "
+                               "Pixel estimates remain available.")
                 if mode == "REAL MEASUREMENT":
                     st.info("Physical results need a valid reference measured on this image or a verified fixed-camera calibration. Without one, this inspection will be INCOMPLETE.")
             else:
@@ -465,11 +468,13 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
             model_proposed, named, crop, warning = assemble_model_proposals(
                 outlined, selected, chart.protocol, scale.pixels_per_cm, models.landmarks, view=view)
             proposed.update(model_proposed)
+            estimated_proposals = dict(proposed)
             if warning:
                 warnings.append(warning)
             proposals, reasons = automatic_measurement_eligibility(
                 outlined, selected, chart.protocol, proposed, scale.pixels_per_cm, image)
-            work = {"signature": state_signature, "proposals": proposals, "reviews": {},
+            work = {"signature": state_signature, "proposals": proposals,
+                    "estimated_proposals": estimated_proposals, "reviews": {},
                     "reasons": reasons, "warnings": warnings, "named": named, "crop": crop,
                     "request_id": uuid4(), "saved_id": None}
             state.garment_auto_result = work
@@ -478,20 +483,24 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
         decision, match, evidence = evaluate_garment(
             chart, declared, outlined, view, scale, work["proposals"], work["reviews"], flat_confirmed=False,
             entries=list(available.values()), model_review=model_review, automatic_reasons=work["reasons"],
-            automatic_mode=True)
+            automatic_mode=True, estimated_proposals=work["estimated_proposals"])
         st.subheader("Automatic results")
         st.dataframe([{"Measurement": d.dimension_name.replace("_", " ").title(),
-                       "Standard": f"{d.target_cm:g} ±{max(d.lower_tolerance_cm, d.upper_tolerance_cm):g} cm",
-                       "Pixels": f"{evidence[d.dimension_name]['actual_px']:.1f} px"
-                                 if evidence[d.dimension_name]["actual_px"] is not None else "Detection unavailable",
-                       "Actual cm": f"{d.actual_cm:.2f} cm" if d.actual_cm is not None else "Unavailable",
+                       "Estimated pixels": (f"{evidence[d.dimension_name]['proposed_px']:.1f} px · "
+                           + ("eligible geometry" if evidence[d.dimension_name]["actual_px"] is not None
+                              else "not verified")
+                           if evidence[d.dimension_name]["proposed_px"] is not None else "Detection unavailable"),
+                       "Actual cm": (f"SIMULATED {d.actual_cm:.2f} cm" if scale.simulated else f"{d.actual_cm:.2f} cm")
+                                    if d.actual_cm is not None else "Unavailable",
+                       "Target cm": f"{d.target_cm:g} ±{max(d.lower_tolerance_cm, d.upper_tolerance_cm):g}",
                        "Difference": f"{d.signed_deviation_cm:+.2f} cm" if d.signed_deviation_cm is not None else "Unavailable",
                        "Status": d.status if d.actual_cm is not None else "INCOMPLETE",
                        "Reason": ("Physical calibration required to convert pixels to centimetres."
-                                  if evidence[d.dimension_name]["actual_px"] is not None
+                                  if not scale.simulated and evidence[d.dimension_name]["actual_px"] is not None
                                   and scale.pixels_per_cm is None else
                                   work["reasons"].get(d.dimension_name, evidence[d.dimension_name]["reason"] or ""))}
                       for d in decision.dimensions], hide_index=True, use_container_width=True)
+        st.caption("Eligible geometry passed automatic checks. Pixel estimates do not represent verified centimetres; physical results require independent calibration.")
         result_label = f"SIMULATED {decision.overall_status}" if scale.simulated else decision.overall_status
         st.write(f"Overall: **{result_label}**")
         show_bgr(garment_overlay(outlined, selected, decision, evidence, scale), "Automatically measured garment")
@@ -506,7 +515,7 @@ def render_garment_inspection(image, identity, params, *, mask_detector=None, la
                     source_type=source_type, captured_at=datetime.fromtimestamp(captured, timezone.utc) if captured else None,
                     request_id=work["request_id"], category_method=category_method,
                     warnings=work["warnings"], model_review=model_review, inspection_session_id=session_record.id,
-                    automatic_reasons=work["reasons"])
+                    automatic_reasons=work["reasons"], estimated_proposals=work["estimated_proposals"])
             except (ValueError, RepositoryError, OSError, IntegrityError, VisionError) as exc:
                 st.error(str(exc))
             else:

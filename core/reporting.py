@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 from tempfile import NamedTemporaryFile
 from datetime import datetime, timezone
@@ -319,12 +320,22 @@ def generate_inspection_pdf(
             story.append(Paragraph(f"[Image file available on disk: {annotated_path.name}]", normal_style))
 
     if garment is not None:
-        story.append(Paragraph("Points of Measurement and Review", section_style))
+        automatic = bool(garment.snapshot.get("automatic_mode"))
+        story.append(Paragraph("Automatic Measurement Provenance" if automatic else "Points of Measurement and Review", section_style))
         for name, row in garment.snapshot["measurements"].items():
             required = "Required" if row["required"] else "Optional"
             offset = f" | Offset {row['offset_cm']:g} cm" if row["offset_cm"] is not None else ""
             story.append(Paragraph(escape(f"{name} | {required} | {row['basis']} | {row['status']}{offset}"), bold_style))
             story.append(Paragraph(escape(row["instruction"]), normal_style))
+            if automatic:
+                proposed_px = row.get("proposed_px")
+                actual_px = row.get("actual_px")
+                if proposed_px is not None:
+                    story.append(Paragraph(escape(f"Estimated pixels — not verified: {proposed_px:.1f} px"), normal_style))
+                if actual_px is not None:
+                    story.append(Paragraph(escape(f"Eligible automatic pixels: {actual_px:.1f} px"), normal_style))
+                if row.get("actual_cm") is not None:
+                    story.append(Paragraph(escape(f"Converted measurement: {row['actual_cm']:.2f} cm"), normal_style))
             if row["reason"]:
                 story.append(Paragraph(escape(row["reason"]), normal_style))
             for label, landmarks in (("Proposed", row["proposed_landmarks"]), ("Reviewed", row["landmarks"])):
@@ -500,12 +511,21 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
             "station_calibration_profile_version",
             "calibration_method",
             "measurement_mode",
+            "calibration_verification",
+            "automatic_measurement_engine",
+            "pom_pixel_evidence_json",
         ]
     )
 
     for insp in inspections:
         passed = sum(1 for m in insp.measurements if m.status == "PASS")
         failed = sum(1 for m in insp.measurements if m.status == "FAIL")
+        snapshot = insp.garment_evidence.snapshot if insp.garment_evidence else {}
+        pixel_evidence = {
+            name: {key: row.get(key) for key in ("proposed_px", "actual_px", "actual_cm", "status",
+                                                    "proposal_evidence", "accepted_evidence", "reason")}
+            for name, row in snapshot.get("measurements", {}).items()
+        }
         writer.writerow(
             [
                 insp.inspection_number,
@@ -541,6 +561,9 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
                  (insp.calibration_profile.method if insp.calibration_profile else "")),
                 (insp.garment_evidence.snapshot.get("measurement_mode", "REAL")
                  if insp.garment_evidence else "REAL"),
+                snapshot.get("calibration_verification", ""),
+                snapshot.get("automatic_measurement", {}).get("engine", ""),
+                json.dumps(pixel_evidence, sort_keys=True),
             ]
         )
 

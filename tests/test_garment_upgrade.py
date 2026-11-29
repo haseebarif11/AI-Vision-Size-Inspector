@@ -1,6 +1,8 @@
 """Garment geometry and production chart tests using synthetic images and temporary data."""
 
 import cv2
+import csv
+import json
 import numpy as np
 import pytest
 from uuid import uuid4
@@ -140,7 +142,7 @@ def test_automatic_no_scale_keeps_pixel_evidence_and_marks_qc_incomplete(chart_d
             outline=result, view="Front", scale=scale, proposals=accepted, reviews={}, flat_confirmed=False,
             operator="Test operator", batch="", source="fixture", camera_id=None, source_type="synthetic",
             captured_at=None, request_id=uuid4(), inspection_session_id=active.id,
-            automatic_reasons=reasons, automatic_mode=True)
+            automatic_reasons=reasons, automatic_mode=True, estimated_proposals=candidates)
         stored = record.garment_evidence.snapshot["measurements"]
     assert decision.overall_status == "INCOMPLETE"
     assert evidence["body_length"]["actual_px"] == pytest.approx(
@@ -149,8 +151,16 @@ def test_automatic_no_scale_keeps_pixel_evidence_and_marks_qc_incomplete(chart_d
     assert evidence["chest_width"]["actual_px"] is None
     assert "calibration" in evidence["chest_width"]["reason"].lower()
     assert stored["body_length"]["actual_px"] == pytest.approx(evidence["body_length"]["actual_px"])
+    assert stored["body_length"]["proposed_px"] == pytest.approx(evidence["body_length"]["proposed_px"])
     assert stored["body_length"]["actual_cm"] is None
     assert record.overall_status == "INCOMPLETE"
+    csv_text = reporting.export_inspections_to_csv([record])
+    csv_row = next(csv.DictReader(csv_text.splitlines()))
+    saved_pixels = json.loads(csv_row["pom_pixel_evidence_json"])
+    assert saved_pixels["body_length"]["proposed_px"] == pytest.approx(evidence["body_length"]["proposed_px"])
+    assert saved_pixels["body_length"]["accepted_evidence"] == "AUTOMATIC_GEOMETRY"
+    pdf_path = reporting.generate_inspection_pdf(record, tmp_path / "pixel-only.pdf")
+    assert pdf_path.exists() and pdf_path.stat().st_size > 0
 
 
 @pytest.mark.skipif(not aruco_available(), reason="This OpenCV build has no ArUco detector")
@@ -195,7 +205,7 @@ def test_automatic_eligible_measurements_decide_without_manual_points(chart_db, 
         assert decision.overall_status == expected
         assert {item.dimension_name for item in decision.dimensions if item.actual_cm is not None} == set(accepted)
         assert evidence["body_length"]["landmarks"]
-        assert all(row["proposal_evidence"] == "AUTOMATIC_GEOMETRY" for row in evidence.values())
+        assert all(row["accepted_evidence"] == "AUTOMATIC_GEOMETRY" for row in evidence.values())
 
 
 def test_angled_sleeve_guides_are_visible_without_becoming_approved_measurements():
@@ -818,10 +828,10 @@ def test_streamlit_automatic_simulation_save_and_reopen(chart_db, tmp_path, monk
     next(widget for widget in app.number_input if widget.label == "Simulated pixels per centimetre").set_value(10.0).run(timeout=60)
     app.button(key="garment_analyze").click().run(timeout=60)
     assert not app.exception
-    table = next(frame.value for frame in app.dataframe if {"Measurement", "Standard", "Actual cm"} <= set(frame.value.columns))
+    table = next(frame.value for frame in app.dataframe if {"Measurement", "Target cm", "Actual cm"} <= set(frame.value.columns))
     rows = table.set_index("Measurement")
     assert "10 simulated px/cm" in " ".join(item.value for item in app.caption)
-    assert rows.loc["Chest Width", "Actual cm"] == f"{targets['chest_width']:.2f} cm", rows.to_dict()
+    assert rows.loc["Chest Width", "Actual cm"] == f"SIMULATED {targets['chest_width']:.2f} cm", rows.to_dict()
     assert rows.loc["Chest Width", "Status"] == "PASS"
     assert "Review points" not in repr(app.subheader)
     next(widget for widget in app.button if widget.label == "Save Inspection").click().run(timeout=60)
@@ -894,19 +904,19 @@ def test_primary_page_uses_uploaded_image_and_keeps_pixel_evidence_without_real_
     app.button(key="garment_analyze").click().run(timeout=60)
     assert not app.exception
     table = next(frame.value for frame in app.dataframe
-                 if {"Measurement", "Pixels", "Actual cm", "Standard", "Status"} <= set(frame.value.columns))
+                 if {"Measurement", "Estimated pixels", "Actual cm", "Target cm", "Status"} <= set(frame.value.columns))
     rows = table.set_index("Measurement")
-    assert rows.loc["Body Length", "Pixels"].endswith(" px")
+    assert rows.loc["Body Length", "Estimated pixels"].endswith(" px · eligible geometry")
     if mode == "REAL MEASUREMENT":
         assert rows.loc["Body Length", "Actual cm"] == "Unavailable"
         assert rows.loc["Body Length", "Status"] == "INCOMPLETE"
-        assert rows.loc["Chest Width", "Pixels"] == "Detection unavailable"
+        assert rows.loc["Chest Width", "Estimated pixels"] == "Detection unavailable"
         assert "approved centimetre offset" in rows.loc["Chest Width", "Reason"]
         assert any("Physical calibration required" in item.value for item in app.warning)
     else:
-        assert rows.loc["Chest Width", "Pixels"].endswith(" px")
-        assert rows.loc["Body Length", "Actual cm"] == f"{targets['body_length']:.2f} cm"
-        assert rows.loc["Chest Width", "Actual cm"] == f"{targets['chest_width']:.2f} cm"
+        assert rows.loc["Chest Width", "Estimated pixels"].endswith(" px · eligible geometry")
+        assert rows.loc["Body Length", "Actual cm"] == f"SIMULATED {targets['body_length']:.2f} cm"
+        assert rows.loc["Chest Width", "Actual cm"] == f"SIMULATED {targets['chest_width']:.2f} cm"
         assert any(result in str(item.value) for item in app.markdown)
 
 
@@ -970,7 +980,7 @@ def test_streamlit_real_measurement_calibration_and_landmark_review(
     if reference_cm > 0:
         next(widget for widget in app.checkbox if "independently measured the reference" in widget.label).check().run(timeout=60)
         assert not app.exception
-    table = next(frame.value for frame in app.dataframe if {"Measurement", "Standard", "Actual cm"} <= set(frame.value.columns))
+    table = next(frame.value for frame in app.dataframe if {"Measurement", "Target cm", "Actual cm"} <= set(frame.value.columns))
     rows = table.set_index("Measurement")
     if reference_cm > 0:
         assert rows.loc["Body Length", "Actual cm"] == f"{targets['body_length']:.2f} cm"
@@ -983,7 +993,7 @@ def test_streamlit_real_measurement_calibration_and_landmark_review(
         assert profile.valid is False
         assert any("Physical calibration required" in item.value for item in app.warning)
         assert rows.loc["Body Length", "Actual cm"] == "Unavailable"
-        assert rows.loc["Body Length", "Pixels"].endswith(" px")
+        assert rows.loc["Body Length", "Estimated pixels"].endswith(" px · eligible geometry")
         assert rows.loc["Chest Width", "Actual cm"] == "Unavailable"
         assert any("INCOMPLETE" in str(item.value) for item in app.markdown)
 

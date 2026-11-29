@@ -174,7 +174,8 @@ def _landmarks(pom, points, method, status, confidence=()):
 
 def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScale, proposals,
                      reviews, *, flat_confirmed, entries, model_review: ModelReviewEvidence | None = None,
-                     automatic_reasons: dict[str, str] | None = None, automatic_mode=False):
+                     automatic_reasons: dict[str, str] | None = None, automatic_mode=False,
+                     estimated_proposals: dict[str, Proposal] | None = None):
     if outline.mask is None or (not flat_confirmed and not automatic_mode):
         raise ValueError("A single accepted outline and a flat garment are required.")
     if view not in {"Front", "Back"} or declared not in entries:
@@ -188,6 +189,7 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
     for name, settings in chart.protocol.items():
         pom = PROTOCOLS[chart.category][name]
         proposal = proposals.get(name, Proposal(()))
+        estimate = (estimated_proposals or proposals).get(name, proposal)
         review = reviews.get(name)
         visible = pom.view is None or pom.view == view
         status = ("UNAVAILABLE" if automatic_mode and not proposal.points and visible else
@@ -244,14 +246,14 @@ def evaluate_garment(chart, declared, outline: Outline, view, scale: GarmentScal
             **settings, "unit": "cm", "actual_cm": value, "status": status, "reason": reason,
             "actual_px": measure_path(points, 1.0, circumference=settings["basis"] == "double_flat")
             if points and source != "UNAVAILABLE" else None,
-            "proposed_px": measure_path(proposal.points, 1.0, circumference=settings["basis"] == "double_flat")
-            if proposal.points else None,
-            "proposal_provider": proposal.provider if proposal.points else None,
-            "proposal_evidence": proposal.evidence if proposal.points else None,
+            "proposed_px": measure_path(estimate.points, 1.0, circumference=settings["basis"] == "double_flat")
+            if estimate.points else None,
+            "proposal_provider": estimate.provider if estimate.points else None,
+            "proposal_evidence": estimate.evidence if estimate.points else None,
             "accepted_evidence": ("MANUAL_VISIBLE_SEAM" if pom.path else ("MANUAL_POINTS" if source == "MANUAL"
                                   else proposal.evidence)) if source != "UNAVAILABLE" else None,
-            "proposed_landmarks": _landmarks(pom, proposal.points, "AUTO", "PROPOSED", proposal.confidence),
-            "outline_guide_landmarks": {key: list(point) for key, point in proposal.guide_landmarks},
+            "proposed_landmarks": _landmarks(pom, estimate.points, "AUTO", "PROPOSED", estimate.confidence),
+            "outline_guide_landmarks": {key: list(point) for key, point in estimate.guide_landmarks},
             "landmarks": _landmarks(pom, points, source, status, scores) if points else [],
             "manual_offset_reference": ({"x": review.anchor[0], "y": review.anchor[1], "method": "MANUAL",
                                          "review_status": status, "confidence": None,
@@ -329,7 +331,8 @@ def garment_overlay(outline: Outline, chart_category, decision, evidence, scale,
 def save_garment(session, *, chart, declared, original, outline, view, scale, proposals, reviews,
                  flat_confirmed, operator, batch, source, camera_id, source_type, captured_at,
                  request_id: UUID, corrections=(), category_method="MANUAL", warnings=(), model_review=None,
-                 inspection_session_id=None, automatic_reasons=None, automatic_mode=False):
+                 inspection_session_id=None, automatic_reasons=None, automatic_mode=False,
+                 estimated_proposals=None):
     if not operator.strip():
         raise ValueError("Enter the inspection operator.")
     # A saved garment must belong to a durable active session and its pinned standard.
@@ -351,7 +354,8 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
         raise ValueError("The selected standard or size entry is no longer eligible.")
     decision, match, poms = evaluate_garment(chart, declared, outline, view, scale, proposals, reviews,
                                             flat_confirmed=flat_confirmed, entries=entries, model_review=model_review,
-                                            automatic_reasons=automatic_reasons, automatic_mode=automatic_mode)
+                                            automatic_reasons=automatic_reasons, automatic_mode=automatic_mode,
+                                            estimated_proposals=estimated_proposals)
     reasons = [*decision.failure_reasons, *decision.incomplete_reasons]
     overlay = garment_overlay(outline, chart.category, decision, poms, scale,
                               named=model_review.landmarks if model_review else None)
@@ -394,7 +398,8 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
             "opencv_probability_score": None,
             "eligibility_checks": ["one_complete_connected_silhouette", "minimum_100px_frame_edge",
                                    "minimum_1_5_percent_foreground", "laplacian_blur_variance_at_least_12",
-                                   "category_specific_topology", "eligible_scale", "protocol_and_path_validity"],
+                                   "category_specific_topology", "protocol_and_path_validity",
+                                   "eligible_scale_for_centimeters_and_centimeter_offsets"],
             "eligible_poms": sorted(proposals), "withheld_poms": automatic_reasons or {},
         },
         "warnings": [*outline.warnings, *warnings], "overall_status": decision.overall_status,

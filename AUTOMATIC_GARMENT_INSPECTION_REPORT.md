@@ -1,36 +1,32 @@
-# Automatic Garment Inspection Report
+# Automatic Garment Inspection — Upgrade 10
 
-Status: **Pixel-first automatic measurement implemented.** The live browser upload could not be completed in this session; the app's real Streamlit uploader path was exercised with an uploaded image in AppTest.
+## Status
+
+Implemented and full automated test suite passed: **180 passed, 1 skipped**. Streamlit's AppTest exercised an actual uploaded image through the automatic page. A separate live browser walkthrough could not be run because this chat has no local browser access.
 
 ## Root cause
 
-Automatic eligibility incorrectly required a valid scale before accepting any proposal. With no real calibration, the backend discarded usable silhouette endpoints before retaining pixel distances, so both geometry and calibration appeared to have failed. The UI then rendered only `Unavailable`. Shirt chest width has an additional physical dependency: the approved offset (for example, 2.5 cm below the armhole) cannot be mapped to an image row without a scale.
+The default Automatic Garment Inspection route already had automatic endpoints, but it discarded the raw proposal set after automatic eligibility filtering. As a result, an endpoint proposal could exist in memory and still be absent from the main table and persisted evidence. The evaluator only had accepted proposals available for its `proposed_px` evidence. In addition, Measurement Studio exposed its review-driven route under the confusing title “Automatic Garment Inspection,” which made the manual review flow appear mandatory.
 
 ## Changes
 
-- `core/garment_vision.py`: image, segmentation, single-object, confidence, topology, and path gates now assess pixel geometry independently of unit scale. A scale is required only to place centimeter-based offset POMs and convert to centimeters.
-- `core/garment_inspection.py`: accepted automatic endpoints retain pixel evidence when centimeter conversion is unavailable; physical decision evaluation remains uncalibrated and therefore INCOMPLETE. The app's printed 5 cm ArUco target is accepted through the reference validation path.
-- `core/garment_outline.py` and `core/garment_measurement.py`: shirt body length uses the visible high-shoulder point beside the neckline to the hem at that same x-coordinate. Shirt chest endpoints use a torso-only row at the approved armhole offset. No maximum-width substitute is used.
-- `ui/garment.py` and `app.py`: the default page is Automatic Garment Inspection. The results show pixels, actual centimeters, expected range, difference, status, and the reason a value is absent. Real mode without a scale retains available pixel evidence and clearly asks for physical calibration; simulation requires an explicit positive scale. The active standard persists when adding another garment and per-image calibration/proposals are reset for new uploads.
-- `tests/test_measurement.py`, `tests/test_garment_upgrade.py`, `tests/test_ui_calibration_safety.py`, and `tests/test_day2.py`: updated protocol expectations and added no-scale pixel, ArUco validation, and primary-uploader coverage. Older capture/review tools remain available outside the default page.
+- `ui/garment.py`: the normal upload path now retains raw proposals separately from automatically accepted proposals, evaluates with no manual review records, shows estimated pixel geometry and conversion status in the main table, explains when pixels are only estimates, and persists the raw proposals with saved evidence. Real centimeters remain unavailable without independent calibration; simulation uses only the entered scale.
+- `core/garment_inspection.py`: evaluation and save accept the separate estimate proposal set. Evidence keeps raw proposal pixels/provider/landmarks apart from eligible geometry and accepted provenance. Missing scale eligibility is documented as applying to centimeter conversion and centimeter-offset placement.
+- `core/reporting.py`: automatic PDFs include a provenance section showing estimated pixels, eligible automatic pixels, and converted centimeters separately. CSV adds calibration verification, automatic engine, and per-POM pixel/provenance JSON.
+- `ui/studio.py`: the review-driven route is labelled “Advanced manual review” so it is not confused with the normal automatic inspection path.
+- `tests/test_garment_upgrade.py` and `tests/test_day2.py`: cover automatic UI output, simulation and physical units, unavailable geometry, retained saved evidence, CSV provenance, and the renamed advanced review tab.
 
-## Automatic eligibility
+## Automatic measurement scope and limitations
 
-A pixel proposal is accepted only when the outline is a single connected garment, is fully inside the frame, meets resolution and blur thresholds, has sufficient model confidence when a model supplied it, matches the supported garment topology, has the required landmarks, and passes POM-specific path and region checks. Unsupported or ambiguous POMs remain unavailable.
+Contour-based supported measurements are shirt body length, chest width when its centimeter offset can be placed, shirt body-waist width when its offset can be placed, shirt bottom-hem width, trouser flat-waist width, trouser overall length, and trouser leg-opening width. Acceptance requires a suitable complete silhouette, image quality/confidence, category-specific topology, and protocol/path validation. Unsupported or ambiguous points are withheld rather than approved automatically.
 
-Supported contour POMs are shirt body length, chest width when its approved offset can be located, body waist width when its offset can be located, and bottom hem width; trouser flat waist width, overall length, and leg opening width. Shirt chest cannot be accurately placed in *pixels* without any known scale because its POM is defined using a centimeter offset. In that case the app reports that offset/calibration dependency, while retaining other valid pixel measurements. Physical centimeters require a verified real reference or station; simulation centimeters use only the entered simulated pixels/cm.
+Shirt body length follows the visible high-shoulder point beside the neckline down to the hem at that x-coordinate. Chest width uses a torso-only row at the protocol's armhole offset. Since that offset is specified in centimeters, it cannot be located in pixels without an eligible scale. Thus body pixel geometry can still be shown while chest is marked detection unavailable with the scale/offset reason. Contours do not establish sewn seams or reliably infer rise, crotch, inseam/outseam, hip, thigh, knee, cuffs, or sleeves. Those required measurements remain INCOMPLETE unless supported eligible endpoints are available.
 
-No trained garment weights are bundled or active by default. OpenCV topology heuristics and the existing optional ONNX adapter are reported honestly. Representative factory data and independent dimensional accuracy validation are still needed before treating silhouette estimates as production-grade.
+Real physical PASS/FAIL requires a valid independently verified reference or station calibration. A detected known-size ArUco reference or verified station can supply physical calibration. Simulation centimeters are explicitly simulated and never constitute physical verification. No target standard dimension is used to derive scale.
 
 ## Validation
 
-- Baseline before Upgrade 9 changes: **176 passed, 1 skipped**.
-- Pixel-first and uploader focused tests: **7 passed** across no-scale real mode, simulated mode, physical calibration, shirt protocol geometry, and the primary-page uploaded-image flow.
-- Full suite after the changes: **180 passed, 1 skipped**.
-- Browser: the Streamlit server ran with an isolated SQLite file. The local browser connector was unavailable, and the existing Edge window rejected takeover while user input was active, so no live browser upload or save/report walkthrough is claimed.
-
-## Known limits
-
-- A configured chest offset in centimetres cannot produce a valid chest row without pixels/cm. The system does not invent that conversion.
-- Contour-only detection does not establish sewn seams, cuffs, rise, crotch, inseam/outseam, hip, thigh, or knee points. Required unsupported dimensions correctly produce INCOMPLETE.
-- Folds, overlap, tilt/perspective, poor contrast, blur, clipping, and reference placement may prevent eligibility or affect accuracy. Simulation is not physical verification.
+- Full test suite: **180 passed, 1 skipped** (using `.codex-test-venv`).
+- Streamlit AppTest uploaded-image flow: covered in the full suite, with real no-scale INCOMPLETE and simulated scale result cases.
+- Saved automatic record: pixel estimates and accepted evidence verified; CSV JSON provenance parsed and checked; PDF generation succeeded.
+- Live browser upload test: not performed; CUA reported local browser access unavailable for this chat.
