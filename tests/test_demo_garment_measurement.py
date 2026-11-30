@@ -135,3 +135,35 @@ def test_saved_demo_keeps_pixels_and_labels_report_outputs(tmp_path):
         assert pixel_only.overall_status == "INCOMPLETE"
         assert evidence["actual_px"] == pytest.approx(measured.body_length_px)
         assert evidence["actual_cm"] is None
+
+
+def test_asymmetric_tolerances_do_not_expand_the_smaller_side():
+    from core.demo_garment_measurement import DemoMeasurement
+    empty = np.zeros((2, 2), np.uint8)
+    result = DemoMeasurement(body_length_px=69.25 * 15.8, chest_width_px=52 * 15.8,
+        body_length_endpoints=None, chest_width_endpoints=None,
+        mask=empty, preview=np.zeros((2, 2, 3), np.uint8), diagnostics={})
+    standard = {"body_length": 70, "chest_width": 52,
+                "body_length_lower_tolerance": 0.5, "body_length_upper_tolerance": 1.0,
+                "chest_width_lower_tolerance": 1.0, "chest_width_upper_tolerance": 1.0}
+    result_qc = simulated_qc(result, 15.8, standard)
+    assert result_qc["measurements"]["body_length"]["status"] == "FAIL"
+    assert result_qc["overall_status"] == "SIMULATED FAIL"
+    result.body_length_px = 70.75 * 15.8
+    assert simulated_qc(result, 15.8, standard)["overall_status"] == "SIMULATED PASS"
+
+
+def test_one_fixed_scale_for_independent_pass_and_fail_images():
+    from pathlib import Path
+    directory = Path(__file__).resolve().parent / "fixtures" / "controlled_demo"
+    standard = {"body_length": 70, "body_length_lower_tolerance": 1,
+                "body_length_upper_tolerance": 1, "chest_width": 52,
+                "chest_width_lower_tolerance": 1, "chest_width_upper_tolerance": 1}
+    for filename, expected in [("01_SHIRT_M_EXPECT_PASS.png", "PASS"),
+                               ("02_SHIRT_M_EXPECT_FAIL.png", "FAIL")]:
+        measured = inspect_tshirt(directory / filename)
+        assert measured.body_length_px is not None
+        assert measured.chest_width_px is not None
+        result = simulated_qc(measured, 15.8, standard)
+        assert result["overall_status"] == "SIMULATED " + expected
+    # The fixtures differ in torso width, not in target standard or scale.

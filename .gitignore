@@ -26,3 +26,6 @@ data/references/*
 *.log
 .DS_Store
 Thumbs.db
+
+data/controlled_demo_acceptance/
+AI_Vision_Size_Inspector_Controlled_Demo_Fixed.zip

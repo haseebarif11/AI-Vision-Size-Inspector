@@ -222,13 +222,14 @@ def _render_demo_auto_measurement(chart, active):
     for key in ("body_length", "chest_width"):
         dim = dimensions[key]
         standard[key] = dim.target_cm
-        standard[f"{key}_tolerance"] = max(dim.lower_tolerance_cm, dim.upper_tolerance_cm)
+        standard[f"{key}_lower_tolerance"] = dim.lower_tolerance_cm
+        standard[f"{key}_upper_tolerance"] = dim.upper_tolerance_cm
     qc = simulated_qc(result, ppc, standard)
     rows = [{"Measurement": label, "Estimated pixels": (f"{qc['measurements'][key]['pixels']:.1f} px"
              if qc["measurements"][key]["pixels"] is not None else "Unavailable"),
              "Simulated cm": (f"{qc['measurements'][key]['cm']:.2f} cm"
              if qc["measurements"][key]["cm"] is not None else "Unavailable"),
-             "Expected cm": f"{dim.target_cm:.2f} ± {max(dim.lower_tolerance_cm, dim.upper_tolerance_cm):.2f}",
+             "Expected cm": f"{dim.target_cm:.2f} (-{dim.lower_tolerance_cm:.2f} / +{dim.upper_tolerance_cm:.2f})",
              "Difference cm": (f"{qc['measurements'][key]['difference_cm']:+.2f}"
              if qc["measurements"][key]["difference_cm"] is not None else "Unavailable"),
              "Status": qc["measurements"][key]["status"]}

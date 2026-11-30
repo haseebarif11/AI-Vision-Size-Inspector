@@ -363,12 +363,20 @@ def generate_inspection_pdf(
     story.append(Paragraph("Quality Notes & Inspection Scope", section_style))
     comments_text = inspection.comments or "No operator comments recorded."
     quality_text = inspection.quality_notes or "Optical segmentation confirmed."
-    limitations = (
-        "<b>Measurement Limitations:</b> This inspection report is generated via 2D optical computer vision "
-        "on a calibrated planar surface. Fabric thickness, material stretch, garment loft, volume, and depth "
-        "are not evaluated from 2D images. Synthetic or laboratory calibration does not guarantee field tolerance "
-        "without physical ruler verification per standard operating procedure."
-    )
+    if simulated:
+        limitations = (
+            "<b>Measurement Limitations:</b> SIMULATED ONLY — NOT PHYSICALLY CALIBRATED. "
+            "The pixels-per-centimetre factor is an operator assumption, not an independently measured scale. "
+            "Dimensions and PASS/FAIL results are demo estimates and cannot be used for production acceptance. "
+            "Fabric thickness, stretch, loft, volume and depth are not evaluated."
+        )
+    else:
+        limitations = (
+            "<b>Measurement Limitations:</b> Physical centimetre results require an independently "
+            "verified measurement-plane calibration. Fabric thickness, stretch, garment loft, volume and "
+            "depth are not evaluated by 2D optical inspection. Field accuracy must be checked with "
+            "independent physical measurements following the approved procedure."
+        )
 
     notes_data = [
         [Paragraph(f"<b>Inspector Comments:</b> {escape(comments_text)}", normal_style)],

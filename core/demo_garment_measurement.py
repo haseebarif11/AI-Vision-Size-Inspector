@@ -199,7 +199,11 @@ def _result(source, mask, body, chest, body_points, chest_points, reasons, diagn
 
 
 def simulated_qc(result: DemoMeasurement, scale_px_per_cm: float, standard: dict) -> dict:
-    """Compare supported pixel estimates to an operator-selected demo standard."""
+    """Compare independent demo pixel estimates to asymmetric size tolerances.
+
+    An older ``<pom>_tolerance`` key remains supported for existing callers,
+    but separately specified lower/upper bounds always take precedence.
+    """
     try:
         scale = float(scale_px_per_cm)
     except (TypeError, ValueError, OverflowError):
@@ -208,14 +212,28 @@ def simulated_qc(result: DemoMeasurement, scale_px_per_cm: float, standard: dict
     rows = {}
     for name, pixels in (("body_length", result.body_length_px), ("chest_width", result.chest_width_px)):
         target = standard.get(name)
-        tol = standard.get(f"{name}_tolerance", 1.0)
-        valid = pixels is not None and valid_scale and target is not None
+        common = standard.get(f"{name}_tolerance", 1.0)
+        lower = standard.get(f"{name}_lower_tolerance", common)
+        upper = standard.get(f"{name}_upper_tolerance", common)
+        try:
+            target = float(target)
+            lower, upper = float(lower), float(upper)
+            bounds_valid = (math.isfinite(target) and math.isfinite(lower) and
+                            math.isfinite(upper) and lower >= 0 and upper >= 0)
+        except (ValueError, TypeError, OverflowError):
+            bounds_valid = False
+        valid = pixels is not None and valid_scale and bounds_valid
         cm = pixels / scale if valid else None
-        diff = cm - float(target) if cm is not None else None
-        rows[name] = {"pixels": pixels, "cm": cm, "expected_cm": target, "difference_cm": diff,
-                      "status": ("PASS" if abs(diff) <= float(tol) else "FAIL") if diff is not None else "INCOMPLETE"}
+        diff = cm - target if cm is not None else None
+        status = ("PASS" if -lower - 1e-9 <= diff <= upper + 1e-9 else "FAIL") if diff is not None else "INCOMPLETE"
+        rows[name] = {"pixels": pixels, "cm": cm, "expected_cm": target if bounds_valid else None,
+                      "lower_tolerance_cm": lower if bounds_valid else None,
+                      "upper_tolerance_cm": upper if bounds_valid else None,
+                      "difference_cm": diff, "status": status}
     statuses = [row["status"] for row in rows.values()]
-    overall = "INCOMPLETE" if "INCOMPLETE" in statuses else ("PASS" if all(s == "PASS" for s in statuses) else "FAIL")
+    # A known, out-of-tolerance required dimension is a failure even if another
+    # required measurement is missing.
+    overall = "FAIL" if "FAIL" in statuses else ("INCOMPLETE" if "INCOMPLETE" in statuses else "PASS")
     return {"measurements": rows, "overall_status": f"SIMULATED {overall}",
             "label": "DEMO ESTIMATE — NOT PHYSICALLY VERIFIED.", "method": result.method,
             "scale_px_per_cm": scale if valid_scale else None}

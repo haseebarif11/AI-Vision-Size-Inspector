@@ -13,7 +13,7 @@ DOCUMENTS = (
     "GARMENT_WORKFLOW.md", "GARMENT_VALIDATION_REPORT.md", "GARMENT_MODEL_SETUP.md",
     "GARMENT_MEASUREMENT_MODES.md", "REAL_GARMENT_MODEL_AUDIT.md", "REAL_MODEL_INTEGRATION_PLAN.md", "SLEEVE_MEASUREMENT_FIX_REPORT.md",
     "FINAL_GARMENT_ACCEPTANCE_REPORT.md", "FINAL_PROJECT_SIGNOFF.md",
-    "DEMO_AUTO_MEASUREMENT_VERIFICATION.md",
+    "DEMO_AUTO_MEASUREMENT_VERIFICATION.md", "CONTROLLED_DEMO_ACCEPTANCE.md",
 )
 SOURCE_DIRS = ("config", "core", "database", "scripts", "tests", "ui")
 STATIC = (
@@ -33,6 +33,7 @@ def release_files(root: Path) -> list[Path]:
         candidates.extend((root / folder).glob("*.py"))
     candidates.extend((root / "data/samples").glob("synthetic_*.png"))
     candidates.extend((root / "MODEL_INTEGRATION_ARTIFACTS/demo_verification").glob("*"))
+    candidates.extend((root / "tests/fixtures/controlled_demo").glob("*"))
     for category in ("shirt", "trouser"):
         for extension in ("csv", "json"):
             candidates.append(root / "examples" / "size_charts" / f"{category}-NON-PRODUCTION-EXAMPLE.{extension}")
