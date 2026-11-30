@@ -531,7 +531,7 @@ def test_all_streamlit_navigation_pages_render_without_exceptions(tmp_path, monk
     app.radio(key="page").set_value("Measurement Studio").run(timeout=60)
     assert not app.exception
     assert [tab.label for tab in app.tabs] == [
-        "Capture", "Calibrate", "Measure", "Review & export", "Advanced manual review",
+        "Capture", "Calibrate", "Measure", "Review & export",
     ]
     for page in ["Automatic Garment Inspection", "Measurement Studio", "Inspection Station Setup", "Inspection History", "More tools"]:
         app.radio(key="page").set_value(page).run(timeout=60)

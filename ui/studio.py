@@ -33,7 +33,6 @@ from core.image_processing import ALLOWED_VIDEO_EXTENSIONS, encode_png, load_ima
 from core.measurement_models import SegmentationParams
 from core.pipeline import distance_measurement, inspect_frame, prepare_working_image
 from ui.components import collect_points, format_measurement, guard, measurement_table, reset_points, show_bgr
-from ui.garment import render_garment_inspection
 from ui.styles import banner
 
 A4_DIMENSIONS_CM = (29.7, 21.0)
@@ -45,8 +44,8 @@ def render_studio() -> None:
         reset_garment_transients(st.session_state)
     st.title("Measurement studio")
     st.caption("Add a photo to measure an object or the distance between two points.")
-    capture, calibrate, measure_tab, review, garment_tab = st.tabs(
-        ["Capture", "Calibrate", "Measure", "Review & export", "Advanced manual review"]
+    capture, calibrate, measure_tab, review = st.tabs(
+        ["Capture", "Calibrate", "Measure", "Review & export"]
     )
     with capture:
         capture_result = _capture_tab()
@@ -68,10 +67,6 @@ def render_studio() -> None:
         _capture_preview()
     with review:
         _review_tab()
-    with garment_tab:
-        image = st.session_state.get("captured_bgr")
-        identity = _current_frame_identity(image) if image is not None else None
-        render_garment_inspection(image, identity, _outline_params(st.session_state.settings, min_area_ratio=0.002))
 
 
 def _capture_tab():

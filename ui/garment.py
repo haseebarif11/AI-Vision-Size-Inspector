@@ -22,7 +22,7 @@ from core.errors import VisionError
 from config.settings import PROJECT_ROOT
 from core.calibration import aruco_available
 from core.calibration_provenance import frame_identity
-from core.calibration_target import TARGET_SOURCE, detect_printed_target
+from core.calibration_target import TARGET_SOURCE, detect_printed_target, printable_target_pdf
 from core.image_processing import load_image_bytes
 from core.garment_charts import (EXAMPLE_LABEL, approve_chart, catalog_variants, create_operator_standard,
                                  eligible_entries, load_chart, validate_chart)
@@ -30,9 +30,10 @@ from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, e
                                      proposal_review_issue, save_demo_garment, save_garment,
                                      simulated_garment_scale)
 from core.demo_garment_measurement import inspect_tshirt, simulated_qc
+from core.calibration import rectify
 from core.garment_models import configured_models
 from core.garment_protocol import PROTOCOLS
-from core.garment_vision import (assemble_model_proposals, automatic_measurement_eligibility,
+from core.garment_vision import (Outline, Proposal, assemble_model_proposals, automatic_measurement_eligibility,
                                  detect_outline, propose_landmarks)
 from core.reporting import generate_inspection_pdf, generate_session_pdf
 from core.measurement_models import SegmentationParams
@@ -55,6 +56,13 @@ def _automatic_upload_changed():
     st.session_state.pop("garment_auto_result", None)
 
 
+def _real_upload_changed():
+    """Prevent calibration/inspection evidence leaking to a different uploaded image."""
+    st.session_state.pop("real_auto_result", None)
+    st.session_state.pop("real_saved_id", None)
+    st.session_state.pop("real_reference_verified", None)
+
+
 def render_automatic_garment_page():
     """Standalone primary workflow: standard, one upload, automatic result."""
     if st.session_state.pop("garment_reset_pending", False):
@@ -75,6 +83,21 @@ def render_automatic_garment_page():
     if active is None or active.status != "ACTIVE":
         state.pop("garment_session_id", None)
         with get_db_session() as session:
+            active_sessions = list(session.scalars(select(InspectionSession).where(
+                InspectionSession.status == "ACTIVE").order_by(InspectionSession.updated_at.desc())))
+            if active_sessions:
+                choices = {item.id: item for item in active_sessions}
+                resume_id = st.selectbox("Resume inspection session", list(choices),
+                    format_func=lambda key: f"{choices[key].session_key} · {choices[key].name or 'Unnamed'}",
+                    key="automatic_resume_session")
+                if st.button("Resume Session", key="automatic_resume_session_button"):
+                    state.garment_session_id = resume_id
+                    state.garment_active_chart_id = choices[resume_id].active_chart_id
+                    state.demo_clear_upload = True
+                    state.real_clear_upload = True
+                    state.pop("real_auto_result", None)
+                    state.pop("real_saved_id", None)
+                    st.rerun()
             charts = list(session.scalars(select(GarmentChart).order_by(
                 GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
             charts = [chart for chart in charts if eligible_entries(chart)]
@@ -109,52 +132,183 @@ def render_automatic_garment_page():
                 f"±{max(dimension.lower_tolerance_cm, dimension.upper_tolerance_cm):g} cm"
                 for dimension in entry.specification.dimensions))
         st.caption(f"Inspection session {active.session_key}; the standard stays active for the next garment.")
+    with st.expander("Set / change garment size, body length, chest width and allowed difference", expanded=True):
+        st.caption("Create a new Shirt S/M/L/XL standard with your own cm targets and tolerance, or select an existing standard. Previously saved inspections keep their original standard.")
+        _render_quick_test_standard()
+        with get_db_session() as db:
+            eligible_charts = [item for item in db.scalars(select(GarmentChart).order_by(GarmentChart.id.desc())) if eligible_entries(item)]
+            if eligible_charts:
+                mapping = {item.id: item for item in eligible_charts}
+                choice = st.selectbox("Existing standard", list(mapping),
+                                      format_func=lambda key: _chart_label(mapping[key]),
+                                      index=list(mapping).index(chart.id) if chart.id in mapping else 0,
+                                      key="automatic_change_chart")
+                if st.button("Change to selected standard", key="automatic_change_standard"):
+                    from core.inspection_sessions import change_standard
+                    record = db.get(InspectionSession, active.id)
+                    change_standard(db, record, mapping[choice])
+                    state.garment_active_chart_id = choice
+                    state.demo_clear_upload = True
+                    state.pop("real_auto_result", None)
+                    st.rerun()
+
+    with st.expander("Session history, exports and controls"):
+        _render_session_controls(allow_standard_change=False)
 
     if state.garment_measurement_mode_value == "AI Image Demo — Automatic Measurement":
         _render_demo_auto_measurement(chart, active)
         return
 
-    upload = st.file_uploader("Upload Garment", type=["png", "jpg", "jpeg"],
-                               key="automatic_garment_upload", on_change=_automatic_upload_changed)
-    if upload is None:
-        st.info("Upload one garment image to continue.")
+    _render_real_auto_measurement(chart, active)
+
+
+def _render_real_auto_measurement(chart, active):
+    """Same pixel-first T-shirt detector as demo, with independent physical calibration.
+
+    The printed marker is automatically detected. User confirms its *printed physical size*,
+    never points on the shirt. Measurements are computed on the rectified camera plane.
+    """
+    state = st.session_state
+    if state.pop("real_reference_reset_pending", False):
+        state.pop("real_reference_verified", None)
+    if state.pop("real_clear_upload", False):
+        state.pop("real_auto_result", None)
+        state.pop("real_saved_id", None)
+        state.real_upload_generation = int(state.get("real_upload_generation", 0)) + 1
+    if chart.category != "SHIRT":
+        st.warning("Automatic Real Measurement currently supports simple, flat-lay T-shirts only. Other garments require a separately validated detector.")
         return
+    entries = eligible_entries(chart)
+    if not entries:
+        st.error("The active standard has no eligible size entries.")
+        return
+    selected_id = st.selectbox("Shirt size", [e.id for e in entries],
+                               format_func=lambda key: next(e.size for e in entries if e.id == key),
+                               key=f"real_auto_size_{active.id}")
+    declared = next(e for e in entries if e.id == selected_id)
+    dims = {d.dimension_name: d for d in declared.specification.dimensions}
+    if not {"body_length", "chest_width"} <= set(dims):
+        st.error("This standard needs body length and chest width. Use Change size / standard above.")
+        return
+    st.caption("This mode uses the same automatic silhouette detector as AI Image Demo. Centimetres require an independent physical reference. Current estimates are NOT validated manufacturer POM measurements.")
+    try:
+        marker_pdf = printable_target_pdf() if aruco_available() else None
+    except (VisionError, ValueError, AttributeError):
+        marker_pdf = None
+    if marker_pdf:
+        st.download_button("Download 5 cm calibration marker (print at Actual size)", marker_pdf,
+                           file_name="size_inspector_5cm_marker.pdf", mime="application/pdf",
+                           key="real_marker_download")
+    st.caption("Place the printed 5 cm marker beside the shirt, on the same flat surface, and photograph both from directly overhead. No garment points need to be selected.")
+    physical_confirmed = st.checkbox("I checked that the printed marker's black square measures 5.0 cm and is on the garment's plane.",
+                                     key="real_reference_verified")
+    upload = st.file_uploader("Upload shirt photo with 5 cm marker", type=["png", "jpg", "jpeg"],
+                              key=f"real_upload_{state.get('real_upload_generation', 0)}",
+                              on_change=_real_upload_changed)
+    if upload is None:
+        st.info("Upload a shirt photo to see pixel measurements. Include the verified marker for physical cm values.")
+        return
+    data = upload.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
     settings = state.settings
-    image = load_image_bytes(upload.getvalue(), upload.name,
-                             max_bytes=settings.max_upload_bytes(), min_edge=settings.min_edge,
-                             max_edge=settings.max_edge)
-    content_hash = hashlib.sha256(upload.getvalue()).hexdigest()
-    camera_id = f"upload:{content_hash[:16]}"
-    nonce = state.get("automatic_upload_nonce") or uuid4().hex
-    captured_at = nonce
-    identity = frame_identity(upload.name, camera_id, captured_at, image.shape[1], image.shape[0])
-    source_type = "image_upload"
-    state.capture_timestamp = None
-    state.source_name = upload.name
-    state.camera_id = camera_id
-    state.capture_source_type = source_type
-    physical_profile = None
-    calibration_reason = "No known-size reference was detected in this upload."
+    image = load_image_bytes(data, upload.name, max_bytes=settings.max_upload_bytes(),
+                             min_edge=settings.min_edge, max_edge=settings.max_edge)
+    camera_id = f"upload:{digest[:16]}"
+    profile = None
+    reason = "No valid Size Inspector marker was detected. Pixel estimates are still available."
     if aruco_available():
         try:
-            candidate = detect_printed_target(image, camera_id=camera_id)
-            if candidate.valid:
-                physical_profile = candidate
-                calibration_reason = "Size Inspector's 5 cm ArUco reference was detected automatically."
+            marker = detect_printed_target(image, camera_id=camera_id)
+            if marker.valid:
+                profile = marker
             else:
-                calibration_reason = candidate.notes or calibration_reason
-        except (VisionError, ValueError) as exc:
-            calibration_reason = str(exc)
-    state.calibration = physical_profile
-    state.manual_calibration_frame = identity if physical_profile else None
-    state.automatic_calibration_reason = calibration_reason
-    state.automatic_image_identity = identity
-    params = SegmentationParams(
-        blur_kernel=settings.blur_kernel, threshold_mode=settings.threshold_mode, invert=settings.invert,
-        morph_kernel=settings.morph_kernel, morph_open=settings.morph_open, morph_close=settings.morph_close,
-        canny_low=settings.canny_low, canny_high=settings.canny_high,
-        min_area_ratio=settings.min_area_ratio)
-    render_garment_inspection(image, identity, params, simple_page=True)
+                reason = marker.notes or ("; ".join(marker.validation_messages)) or reason
+        except (VisionError, ValueError, cv2.error) as exc:
+            reason = str(exc)
+    else:
+        reason = "OpenCV ArUco is unavailable. Install the supported OpenCV package to use automatic reference detection."
+    with get_db_session() as db:
+        scale = check_scale(db, profile, frame_size=(image.shape[1], image.shape[0]),
+                            camera_id=camera_id, source_type="image_upload", same_frame=True,
+                            reference_confirmed=physical_confirmed)
+    rectified = image
+    if scale.pixels_per_cm is not None and profile is not None and profile.homography is not None:
+        try:
+            rectified = rectify(image, profile)
+        except (ValueError, VisionError, cv2.error) as exc:
+            st.error(f"Cannot rectify the calibration reference: {exc}")
+            return
+    if scale.pixels_per_cm is None:
+        st.warning(f"REAL MEASUREMENT: physical calibration unavailable. {reason if profile is None else scale.reason} The shirt can still be measured in pixels, but cannot receive physical PASS/FAIL.")
+    else:
+        st.success(f"Physical reference detected: {scale.pixels_per_cm:.3f} pixels/cm in the rectified image. Results require independent real-garment accuracy validation.")
+    fingerprint = (digest, selected_id, scale.pixels_per_cm, physical_confirmed)
+    if st.button("Automatically Inspect", type="primary", key="real_auto_inspect"):
+        state.real_auto_result = (fingerprint, inspect_tshirt(rectified))
+        state.real_saved_id = None
+    stored = state.get("real_auto_result")
+    if not stored or stored[0] != fingerprint:
+        return
+    result = stored[1]
+    st.subheader("Automatic measurements")
+    st.image(cv2.cvtColor(result.preview, cv2.COLOR_BGR2RGB), caption="Automatically detected body and chest paths", use_container_width=True)
+    standard = {}
+    for key in ("body_length", "chest_width"):
+        dim = dims[key]
+        standard[key] = dim.target_cm
+        standard[f"{key}_lower_tolerance"] = dim.lower_tolerance_cm
+        standard[f"{key}_upper_tolerance"] = dim.upper_tolerance_cm
+    computed = simulated_qc(result, scale.pixels_per_cm or 0.0, standard)
+    st.dataframe([{
+        "Measurement": label,
+        "Detected px": f"{computed['measurements'][key]['pixels']:.1f}" if computed['measurements'][key]['pixels'] is not None else "Detection unavailable",
+        "Actual cm": f"{computed['measurements'][key]['cm']:.2f}" if computed['measurements'][key]['cm'] is not None else "Calibration required",
+        "Expected cm": f"{dim.target_cm:.2f} (-{dim.lower_tolerance_cm:.2f}/+{dim.upper_tolerance_cm:.2f})",
+        "Status": computed['measurements'][key]['status'],
+    } for key, label, dim in (("body_length", "Body Length", dims["body_length"]),
+                              ("chest_width", "Chest Width", dims["chest_width"]))],
+        hide_index=True, use_container_width=True)
+    status = computed["overall_status"].replace("SIMULATED ", "") if scale.pixels_per_cm is not None else "INCOMPLETE"
+    st.markdown(f"**Overall: {'TEST ' if scale.pixels_per_cm is not None else ''}{status}**")
+    st.caption("Automatically estimated T-shirt geometry. Even calibrated physical cm values are not certified manufacturer POMs until independently validated.")
+    if st.button("Save Inspection", key="save_real_auto_garment", disabled=bool(state.get("real_saved_id"))):
+        try:
+            from core.garment_inspection import ModelReviewEvidence, save_garment
+            proposals = {}
+            for key, ends in (("body_length", result.body_length_endpoints),
+                              ("chest_width", result.chest_width_endpoints)):
+                if ends:
+                    proposals[key] = Proposal(tuple(tuple(float(n) for n in point) for point in ends),
+                                              provider=result.method, evidence="AUTOMATIC_GEOMETRY")
+            outline = Outline(image=rectified, mask=result.mask, category="SHIRT", reason="",
+                              warnings=["Real physical scale; garment POM geometry is an unvalidated automatic silhouette estimate."],
+                              version=result.method)
+            with get_db_session() as db:
+                persisted_chart = db.get(GarmentChart, active.active_chart_id)
+                persisted_entry = next(e for e in eligible_entries(persisted_chart) if e.id == declared.id)
+                saved = save_garment(db, chart=persisted_chart, declared=persisted_entry,
+                                    original=image, outline=outline, view="Front", scale=scale,
+                                    proposals=proposals, reviews={}, flat_confirmed=False,
+                                    operator=active.operator_name or "Operator", batch=active.batch_number or "",
+                                    source=f"upload:{digest[:16]}", camera_id=camera_id,
+                                    source_type="image_upload", captured_at=None, request_id=uuid4(),
+                                    category_method="AUTO_TSHIRT_SILHOUETTE_ESTIMATE",
+                                    warnings=["Automatically detected contour landmarks are not validated for factory POM tolerances."],
+                                    model_review=ModelReviewEvidence(category="SHIRT", model_configuration=result.method),
+                                    inspection_session_id=active.id,
+                                    automatic_reasons={key: "Automatic silhouette geometry unavailable." for key in
+                                                       ("body_length", "chest_width") if key not in proposals},
+                                    automatic_mode=True, estimated_proposals=proposals)
+            state.real_saved_id = saved.id
+            st.success("Physical-test inspection saved with its calibration source and measurement evidence.")
+        except (ValueError, VisionError, RepositoryError, IntegrityError, OSError) as exc:
+            st.error(str(exc))
+    if state.get("real_saved_id"):
+        st.success("Inspection saved in SQLite.")
+    if st.button("Add Next Garment", key="real_next_garment"):
+        state.real_clear_upload = True
+        state.real_reference_reset_pending = True
+        st.rerun()
 
 
 def _render_demo_auto_measurement(chart, active):
@@ -675,7 +829,7 @@ def _render_quick_test_standard():
             st.markdown(f"**{name.replace('_', ' ').title()}**")
             cols = st.columns(3 if advanced else 1)
             values[name] = {"dimension": name,
-                "target_cm": cols[0].number_input(f"{name} expected (cm)", min_value=0.0, value=0.0,
+                "target_cm": cols[0].number_input(f"{name} expected (cm)", min_value=0.0, value=(70.0 if name == "body_length" else 52.0 if name == "chest_width" else 0.0),
                     step=0.1, key=f"quick_{category}_{name}_target"), "required": True,
                 "basis": "direct"}
             values[name]["required"] = st.checkbox(f"{name} is required", value=True,
@@ -704,8 +858,17 @@ def _render_quick_test_standard():
         with get_db_session() as db:
             chart = create_operator_standard(db, category=category, size=size,
                 dimensions=list(values.values()), common_tolerance=common, operator=operator)
-            from core.inspection_sessions import start_session
-            record = start_session(db, chart, name="Quick test session", operator_name=operator)
+            from core.inspection_sessions import start_session, change_standard
+            existing_id = st.session_state.get("garment_session_id")
+            existing = db.get(InspectionSession, existing_id) if existing_id else None
+            if existing is not None and existing.status == "ACTIVE":
+                change_standard(db, existing, chart)
+                record = existing
+                st.session_state.demo_clear_upload = True
+                st.session_state.real_clear_upload = True
+                st.session_state.pop("real_auto_result", None)
+            else:
+                record = start_session(db, chart, name="Quick test session", operator_name=operator)
             st.session_state.garment_session_id = record.id
             st.session_state.garment_active_chart_id = record.active_chart_id
             st.session_state.garment_review = None
@@ -732,7 +895,7 @@ def get_session_record(session_id):
         return db.get(InspectionSession, session_id)
 
 
-def _render_session_controls():
+def _render_session_controls(*, allow_standard_change=True):
     state = st.session_state
     with get_db_session() as db:
         current_id = state.get("garment_session_id")
@@ -790,9 +953,9 @@ def _render_session_controls():
             if exports and exports[0] == export_signature:
                 st.download_button("Download Session CSV", exports[1], f"{current.session_key}.csv", "text/csv")
                 st.download_button("Download Session PDF", exports[2], f"{current.session_key}.pdf", "application/pdf")
-            if current.status == "ACTIVE" and st.button("Change Standard", key="garment_toggle_change_standard"):
+            if allow_standard_change and current.status == "ACTIVE" and st.button("Change Standard", key="garment_toggle_change_standard"):
                 state.garment_change_standard = not state.get("garment_change_standard", False)
-            if state.get("garment_change_standard"):
+            if allow_standard_change and state.get("garment_change_standard"):
                 charts = list(db.scalars(select(GarmentChart).order_by(GarmentChart.effective_date.desc(), GarmentChart.id.desc())))
                 charts = [item for item in charts if eligible_entries(item)]
                 mapping = {item.id: item for item in charts}
@@ -884,6 +1047,8 @@ def _render_session_controls():
                 finish_session(db, current)
                 state.garment_review = None
                 state.garment_clear_upload = True
+                state.demo_clear_upload = True
+                state.real_clear_upload = True
                 state.capture_generation = state.get("capture_generation", 0) + 1
                 state.garment_reset_pending = True
                 st.rerun()
@@ -893,6 +1058,8 @@ def _render_session_controls():
                 state.garment_show_history = False
                 state.garment_review = None
                 state.garment_clear_upload = True
+                state.demo_clear_upload = True
+                state.real_clear_upload = True
                 state.garment_reset_pending = True
                 st.rerun()
             return
