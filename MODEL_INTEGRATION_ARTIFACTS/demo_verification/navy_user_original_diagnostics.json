@@ -1,0 +1,47 @@
+{
+  "image": "MODEL_INTEGRATION_ARTIFACTS\\navy_user_original.png",
+  "body_length_px": 983.0,
+  "chest_width_px": 803.0,
+  "body_length_endpoints": [
+    [
+      458.0,
+      179.0
+    ],
+    [
+      458.0,
+      1162.0
+    ]
+  ],
+  "chest_width_endpoints": [
+    [
+      251.0,
+      550.0
+    ],
+    [
+      1054.0,
+      550.0
+    ]
+  ],
+  "diagnostics": {
+    "contrast_score": 14.953338623046875,
+    "threshold_lab_distance": 12.0,
+    "component_areas": [
+      986825
+    ],
+    "bbox_xywh": [
+      40,
+      17,
+      1230,
+      1155
+    ],
+    "sleeve_junction_y": 507,
+    "sleeve_transition_strength": 0.2041912339362445,
+    "chest_scanline_y": 550,
+    "quality": "supported",
+    "reasons": [],
+    "confidence": "moderate",
+    "method": "demo-flatlay-tshirt-scanline-v1"
+  },
+  "method": "demo-flatlay-tshirt-scanline-v1",
+  "label": "DEMO ESTIMATE \u2014 NOT PHYSICALLY VERIFIED."
+}

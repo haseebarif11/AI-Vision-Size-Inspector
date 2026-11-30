@@ -1,0 +1,47 @@
+{
+  "image": "MODEL_INTEGRATION_ARTIFACTS\\white_flat_lay_sample.jpg",
+  "body_length_px": 1557.0,
+  "chest_width_px": 761.0,
+  "body_length_endpoints": [
+    [
+      624.0,
+      571.0
+    ],
+    [
+      624.0,
+      2128.0
+    ]
+  ],
+  "chest_width_endpoints": [
+    [
+      441.0,
+      1205.0
+    ],
+    [
+      1202.0,
+      1205.0
+    ]
+  ],
+  "diagnostics": {
+    "contrast_score": 203.35682678222656,
+    "threshold_lab_distance": 12.0,
+    "component_areas": [
+      1699084
+    ],
+    "bbox_xywh": [
+      138,
+      315,
+      1432,
+      1829
+    ],
+    "sleeve_junction_y": 907,
+    "sleeve_transition_strength": 0.3230377681912808,
+    "chest_scanline_y": 1205,
+    "quality": "supported",
+    "reasons": [],
+    "confidence": "moderate",
+    "method": "demo-flatlay-tshirt-scanline-v1"
+  },
+  "method": "demo-flatlay-tshirt-scanline-v1",
+  "label": "DEMO ESTIMATE \u2014 NOT PHYSICALLY VERIFIED."
+}

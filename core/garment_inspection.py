@@ -332,7 +332,7 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
                  flat_confirmed, operator, batch, source, camera_id, source_type, captured_at,
                  request_id: UUID, corrections=(), category_method="MANUAL", warnings=(), model_review=None,
                  inspection_session_id=None, automatic_reasons=None, automatic_mode=False,
-                 estimated_proposals=None):
+                 estimated_proposals=None, demo_engine=None):
     if not operator.strip():
         raise ValueError("Enter the inspection operator.")
     # A saved garment must belong to a durable active session and its pinned standard.
@@ -392,7 +392,9 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
         "coordinate_space": "rectified_image_px" if scale.profile and scale.profile.perspective_corrected else "source_image_px",
         "measurements": poms, "corrections": list(corrections), "decision_reasons": reasons,
         "automatic_measurement": {
-            "engine": "opencv-topology-gated-v1",
+            "engine": demo_engine or "opencv-topology-gated-v1",
+            "provenance": "DEMO_ESTIMATED_GEOMETRY" if demo_engine else "REAL_MEASUREMENT_PIPELINE",
+            "warning": "DEMO ESTIMATE — NOT PHYSICALLY VERIFIED." if demo_engine else None,
             "model_weights_loaded": bool(model_review and model_review.landmark_provider),
             "model_score_threshold": 0.65,
             "opencv_probability_score": None,
@@ -453,3 +455,30 @@ def save_garment(session, *, chart, declared, original, outline, view, scale, pr
             folder.rmdir()
         raise
     return record
+
+
+def save_demo_garment(session, *, chart, declared, image, result, scale, operator,
+                      inspection_session_id, request_id, source, camera_id, captured_at=None):
+    """Persist demo-engine endpoints using existing SQLite and report records."""
+    from core.garment_vision import Outline, Proposal
+
+    proposals = {}
+    for name, endpoints in (("body_length", result.body_length_endpoints),
+                            ("chest_width", result.chest_width_endpoints)):
+        if endpoints:
+            proposals[name] = Proposal(tuple(tuple(float(v) for v in p) for p in endpoints),
+                                       provider=result.method, evidence="AUTOMATIC_GEOMETRY")
+    reasons = {name: "Demo engine could not support this measurement geometry."
+               for name, value in (("body_length", result.body_length_px),
+                                   ("chest_width", result.chest_width_px)) if value is None}
+    outline = Outline(image=image, mask=result.mask, category="SHIRT", reason="",
+                      warnings=["DEMO ESTIMATE — NOT PHYSICALLY VERIFIED."], version=result.method)
+    review = ModelReviewEvidence(category="SHIRT", model_configuration=result.method)
+    return save_garment(session, chart=chart, declared=declared, original=image, outline=outline,
+        view="Front", scale=scale, proposals=proposals, reviews={}, flat_confirmed=False,
+        operator=operator or "Operator", batch="", source=source, camera_id=camera_id,
+        source_type="image_upload", captured_at=captured_at, request_id=request_id,
+        category_method="DEMO_AUTO_MEASUREMENT", warnings=[*result.diagnostics.get("reasons", [])],
+        model_review=review, inspection_session_id=inspection_session_id,
+        automatic_reasons=reasons, automatic_mode=True, estimated_proposals=proposals,
+        demo_engine=result.method)

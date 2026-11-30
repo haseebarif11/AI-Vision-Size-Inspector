@@ -108,7 +108,9 @@ def generate_inspection_pdf(
     raw_status = inspection.overall_status
     simulated = bool(garment and garment.snapshot.get("measurement_mode") == "SIMULATION")
     quick_test = bool(garment and garment.snapshot.get("chart", {}).get("standard_mode") == "OPERATOR_DEFINED")
-    subtitle = ("SIMULATED INSPECTION REPORT · NOT PHYSICALLY VERIFIED · NOT FOR PRODUCTION RELEASE"
+    demo_estimate = bool(garment and garment.snapshot.get("automatic_measurement", {}).get("provenance") == "DEMO_ESTIMATED_GEOMETRY")
+    subtitle = ("DEMO ESTIMATE — NOT PHYSICALLY VERIFIED. · SIMULATED QC · NOT FOR PRODUCTION RELEASE"
+                if demo_estimate else "SIMULATED INSPECTION REPORT · NOT PHYSICALLY VERIFIED · NOT FOR PRODUCTION RELEASE"
                 if simulated else "OPERATOR-DEFINED TEST REPORT · NOT MANUFACTURER APPROVED"
                 if quick_test else "Inspection Certificate")
     story.append(Paragraph(
@@ -447,7 +449,9 @@ def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes
         pom_lines = []
         for measurement in inspection.measurements:
             actual = f"{measurement.actual_cm:.2f} cm" if measurement.actual_cm is not None else "Missing/invalid"
-            pom_lines.append(f"{escape(measurement.dimension_name)}: {actual}; allowed {measurement.lower_limit_cm:.2f}-{measurement.upper_limit_cm:.2f} cm; {escape(measurement.status)}"
+            pixel = evidence.snapshot.get("measurements", {}).get(measurement.dimension_name, {}).get("actual_px") if evidence else None
+            pixel_text = f"; {pixel:.1f} px" if pixel is not None else ""
+            pom_lines.append(f"{escape(measurement.dimension_name)}: {actual}{pixel_text}; allowed {measurement.lower_limit_cm:.2f}-{measurement.upper_limit_cm:.2f} cm; {escape(measurement.status)}"
                              + (f" ({escape(measurement.quality_notes)})" if measurement.quality_notes else ""))
         measure_cell = Paragraph("<br/>".join(pom_lines) or "No saved measurement rows", styles["BodyText"])
         quick = chart.get("standard_mode") == "OPERATOR_DEFINED"
@@ -457,6 +461,8 @@ def generate_session_pdf(session_record, inspections: list[Inspection]) -> bytes
         result = f"SIMULATED {inspection.overall_status}" if is_simulated else (f"TEST {inspection.overall_status}" if quick else inspection.overall_status)
         if is_simulated:
             standard = f"{standard} · SIMULATION ONLY"
+            if evidence.snapshot.get("automatic_measurement", {}).get("provenance") == "DEMO_ESTIMATED_GEOMETRY":
+                standard = f"{standard} · DEMO ESTIMATE — NOT PHYSICALLY VERIFIED."
         rows.append([inspection.inspection_number, inspection.inspection_datetime.strftime("%Y-%m-%d %H:%M UTC"),
                      result, standard, str(chart.get("version", "")), measure_cell])
     table = Table(rows, repeatRows=1, colWidths=[90, 92, 55, 110, 38, 155])
@@ -559,7 +565,9 @@ def export_inspections_to_csv(inspections: list[Inspection]) -> str:
                 (insp.station_calibration_profile.calibration_data_json and "fixed_table"
                  if getattr(insp, "station_calibration_profile", None) else
                  (insp.calibration_profile.method if insp.calibration_profile else "")),
-                (insp.garment_evidence.snapshot.get("measurement_mode", "REAL")
+                (("AI_IMAGE_DEMO — DEMO ESTIMATE — NOT PHYSICALLY VERIFIED."
+                  if snapshot.get("automatic_measurement", {}).get("provenance") == "DEMO_ESTIMATED_GEOMETRY"
+                  else insp.garment_evidence.snapshot.get("measurement_mode", "REAL"))
                  if insp.garment_evidence else "REAL"),
                 snapshot.get("calibration_verification", ""),
                 snapshot.get("automatic_measurement", {}).get("engine", ""),

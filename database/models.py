@@ -413,6 +413,7 @@ class InspectionSession(Base):
     batch_number = Column(String(64), nullable=True, index=True)
     operator_name = Column(String(64), nullable=True)
     notes = Column(Text, nullable=True)
+    demo_pixels_per_cm = Column(Float, nullable=True)
     active_chart_id = Column(Integer, ForeignKey("garment_charts.id", ondelete="RESTRICT"), nullable=False)
     status = Column(String(16), nullable=False, default="ACTIVE", index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)

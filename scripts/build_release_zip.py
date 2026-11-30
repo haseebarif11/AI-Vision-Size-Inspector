@@ -13,6 +13,7 @@ DOCUMENTS = (
     "GARMENT_WORKFLOW.md", "GARMENT_VALIDATION_REPORT.md", "GARMENT_MODEL_SETUP.md",
     "GARMENT_MEASUREMENT_MODES.md", "REAL_GARMENT_MODEL_AUDIT.md", "REAL_MODEL_INTEGRATION_PLAN.md", "SLEEVE_MEASUREMENT_FIX_REPORT.md",
     "FINAL_GARMENT_ACCEPTANCE_REPORT.md", "FINAL_PROJECT_SIGNOFF.md",
+    "DEMO_AUTO_MEASUREMENT_VERIFICATION.md",
 )
 SOURCE_DIRS = ("config", "core", "database", "scripts", "tests", "ui")
 STATIC = (
@@ -21,6 +22,8 @@ STATIC = (
     "frigate/config/config.yml.example", "examples/garment-model-manifest.json.example",
     "data/samples/sleeve_validation/input.png", "data/samples/sleeve_validation/before.png",
     "data/samples/sleeve_validation/after.png",
+    "MODEL_INTEGRATION_ARTIFACTS/navy_user_original.png",
+    "MODEL_INTEGRATION_ARTIFACTS/white_flat_lay_sample.jpg",
 )
 
 
@@ -29,6 +32,7 @@ def release_files(root: Path) -> list[Path]:
     for folder in SOURCE_DIRS:
         candidates.extend((root / folder).glob("*.py"))
     candidates.extend((root / "data/samples").glob("synthetic_*.png"))
+    candidates.extend((root / "MODEL_INTEGRATION_ARTIFACTS/demo_verification").glob("*"))
     for category in ("shirt", "trouser"):
         for extension in ("csv", "json"):
             candidates.append(root / "examples" / "size_charts" / f"{category}-NON-PRODUCTION-EXAMPLE.{extension}")

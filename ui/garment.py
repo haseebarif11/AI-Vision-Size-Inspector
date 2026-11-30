@@ -12,6 +12,7 @@ from io import StringIO
 from uuid import uuid4
 
 import streamlit as st
+import cv2
 from reportlab.platypus.doctemplate import LayoutError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -26,7 +27,9 @@ from core.image_processing import load_image_bytes
 from core.garment_charts import (EXAMPLE_LABEL, approve_chart, catalog_variants, create_operator_standard,
                                  eligible_entries, load_chart, validate_chart)
 from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
-                                     proposal_review_issue, save_garment, simulated_garment_scale)
+                                     proposal_review_issue, save_demo_garment, save_garment,
+                                     simulated_garment_scale)
+from core.demo_garment_measurement import inspect_tshirt, simulated_qc
 from core.garment_models import configured_models
 from core.garment_protocol import PROTOCOLS
 from core.garment_vision import (assemble_model_proposals, automatic_measurement_eligibility,
@@ -60,6 +63,9 @@ def render_automatic_garment_page():
     st.title("Automatic Garment Inspection")
     st.caption("Choose a standard, upload one flat garment image, then inspect it automatically.")
     state = st.session_state
+    state.garment_measurement_mode_value = st.radio(
+        "Inspection mode", ["REAL MEASUREMENT", "AI Image Demo — Automatic Measurement"],
+        horizontal=True, key="automatic_garment_mode")
     if state.pop("garment_clear_upload", False):
         state.pop("automatic_garment_upload", None)
         state.pop("automatic_upload_nonce", None)
@@ -104,6 +110,10 @@ def render_automatic_garment_page():
                 for dimension in entry.specification.dimensions))
         st.caption(f"Inspection session {active.session_key}; the standard stays active for the next garment.")
 
+    if state.garment_measurement_mode_value == "AI Image Demo — Automatic Measurement":
+        _render_demo_auto_measurement(chart, active)
+        return
+
     upload = st.file_uploader("Upload Garment", type=["png", "jpg", "jpeg"],
                                key="automatic_garment_upload", on_change=_automatic_upload_changed)
     if upload is None:
@@ -145,6 +155,119 @@ def render_automatic_garment_page():
         canny_low=settings.canny_low, canny_high=settings.canny_high,
         min_area_ratio=settings.min_area_ratio)
     render_garment_inspection(image, identity, params, simple_page=True)
+
+
+def _render_demo_auto_measurement(chart, active):
+    """Separate pixel-first demo workflow; the production pipeline is untouched."""
+    state = st.session_state
+    if state.pop("demo_clear_upload", False):
+        state.pop("demo_auto_result", None)
+        state.pop("demo_saved_id", None)
+        state.demo_upload_generation = int(state.get("demo_upload_generation", 0)) + 1
+    if chart.category != "SHIRT":
+        st.error("AI Image Demo automatic measurement currently supports T-shirts only. Select a shirt standard.")
+        return
+    entries = eligible_entries(chart)
+    entry_ids = {entry.id: entry for entry in entries}
+    if not entries:
+        st.error("This size standard has no eligible size entries.")
+        return
+    selected_id = st.selectbox("Size", list(entry_ids), format_func=lambda key: entry_ids[key].size,
+                               key=f"demo_size_{active.id}")
+    declared = entry_ids[selected_id]
+    dimensions = {item.dimension_name: item for item in declared.specification.dimensions}
+    if not {"body_length", "chest_width"} <= set(dimensions):
+        st.error("The selected shirt standard must include body_length and chest_width.")
+        return
+    st.caption("Demo estimates use the selected standard for comparison. Results are never physical or production measurements.")
+    upload_key = f"demo_garment_upload_{state.get('demo_upload_generation', 0)}"
+    upload = st.file_uploader("Upload shirt image", type=["png", "jpg", "jpeg"], key=upload_key)
+    if upload is None:
+        st.info("Upload one flat-lay T-shirt image to begin.")
+        return
+    data = upload.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    settings = state.settings
+    image = load_image_bytes(data, upload.name, max_bytes=settings.max_upload_bytes(),
+                             min_edge=settings.min_edge, max_edge=settings.max_edge)
+    stored_ppc = float(active.demo_pixels_per_cm or 0.0)
+    widget_key = f"demo_scale_input_{active.id}"
+    if widget_key not in state:
+        state[widget_key] = stored_ppc
+    ppc = st.number_input("Simulated pixels per centimetre", min_value=0.0,
+                          step=0.1, key=widget_key,
+                          on_change=_persist_demo_scale, args=(active.id, widget_key),
+                          help="One operator-entered simulated scale is retained for this inspection session.")
+    st.caption("Keep the same scale for images captured at the same crop and resolution. Different image sizes or crops can use different px/cm scales.")
+    if st.button("Automatically Inspect", type="primary", key="demo_auto_inspect"):
+        state.demo_auto_result = (digest, inspect_tshirt(image))
+        state.demo_saved_id = None
+    stored = state.get("demo_auto_result")
+    if not stored or stored[0] != digest:
+        return
+    result = stored[1]
+    st.warning("DEMO ESTIMATE — NOT PHYSICALLY VERIFIED.")
+    st.subheader("Pixel estimates")
+    st.write(f"Body Length: **{result.body_length_px:.1f} pixels**" if result.body_length_px is not None
+             else "Body Length: **Unavailable**")
+    st.write(f"Chest Width: **{result.chest_width_px:.1f} pixels**" if result.chest_width_px is not None
+             else "Chest Width: **Unavailable**")
+    cols = st.columns(2)
+    cols[0].image(result.mask, caption="Garment segmentation mask", clamp=True)
+    cols[1].image(cv2.cvtColor(result.preview, cv2.COLOR_BGR2RGB), caption="Automatic measurement endpoints", use_container_width=True)
+    if result.diagnostics.get("reasons"):
+        for reason in result.diagnostics["reasons"]:
+            st.warning(reason)
+    standard = {}
+    for key in ("body_length", "chest_width"):
+        dim = dimensions[key]
+        standard[key] = dim.target_cm
+        standard[f"{key}_tolerance"] = max(dim.lower_tolerance_cm, dim.upper_tolerance_cm)
+    qc = simulated_qc(result, ppc, standard)
+    rows = [{"Measurement": label, "Estimated pixels": (f"{qc['measurements'][key]['pixels']:.1f} px"
+             if qc["measurements"][key]["pixels"] is not None else "Unavailable"),
+             "Simulated cm": (f"{qc['measurements'][key]['cm']:.2f} cm"
+             if qc["measurements"][key]["cm"] is not None else "Unavailable"),
+             "Expected cm": f"{dim.target_cm:.2f} ± {max(dim.lower_tolerance_cm, dim.upper_tolerance_cm):.2f}",
+             "Difference cm": (f"{qc['measurements'][key]['difference_cm']:+.2f}"
+             if qc["measurements"][key]["difference_cm"] is not None else "Unavailable"),
+             "Status": qc["measurements"][key]["status"]}
+            for key, label, dim in (("body_length", "Body Length", dimensions["body_length"]),
+                                    ("chest_width", "Chest Width", dimensions["chest_width"]))]
+    st.dataframe(rows, hide_index=True, use_container_width=True)
+    st.write(f"Overall: **{qc['overall_status']}**")
+    st.caption("Simulated QC · DEMO ESTIMATE — NOT PHYSICALLY VERIFIED.")
+    if st.button("Save Inspection", key="save_demo_garment") and not state.get("demo_saved_id"):
+        scale = simulated_garment_scale(ppc, (image.shape[1], image.shape[0]))
+        try:
+            with get_db_session() as session:
+                current_chart = session.get(GarmentChart, active.active_chart_id)
+                current_entry = next((e for e in eligible_entries(current_chart) if e.id == declared.id), None)
+                if current_entry is None:
+                    raise ValueError("The selected size is no longer eligible in this standard.")
+                saved = save_demo_garment(session, chart=current_chart, declared=current_entry,
+                    image=image, result=result, scale=scale, operator=active.operator_name or "Operator",
+                    inspection_session_id=active.id, request_id=uuid4(),
+                    source=f"upload:{digest[:16]}", camera_id=f"upload:{digest[:16]}")
+            state.demo_saved_id = saved.id
+            st.success("Demo inspection saved in the session history.")
+        except (ValueError, RepositoryError, IntegrityError, OSError) as exc:
+            st.error(str(exc))
+    if state.get("demo_saved_id"):
+        st.success("Inspection saved in SQLite.")
+    if st.button("Add Next Garment", key="demo_add_next_garment"):
+        state.demo_clear_upload = True
+        st.rerun()
+
+
+def _persist_demo_scale(session_id, widget_key):
+    """Save operator-selected simulated scale on the durable inspection session."""
+    value = float(st.session_state[widget_key])
+    with get_db_session() as db:
+        record = db.get(InspectionSession, session_id)
+        if record is None or record.status != "ACTIVE":
+            raise ValueError("The active inspection session is no longer available.")
+        record.demo_pixels_per_cm = value
 
 
 def _build_single_size_entry(variant, dimension_values, poms):

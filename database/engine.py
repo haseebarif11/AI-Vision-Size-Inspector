@@ -136,6 +136,7 @@ def init_db(engine: Engine | None = None) -> None:
             "physical_verification_status": "VARCHAR(32) NOT NULL DEFAULT 'NOT_PHYSICALLY_VERIFIED'",
             "profile_status": "VARCHAR(32) NOT NULL DEFAULT 'UNVERIFIED'",
         },
+        "inspection_sessions": {"demo_pixels_per_cm": "FLOAT"},
         "calibration_verification_events": {
             "verification_type": "VARCHAR(32) NOT NULL DEFAULT 'OPERATOR_ACKNOWLEDGMENT'",
             "reference_width_cm": "FLOAT",
