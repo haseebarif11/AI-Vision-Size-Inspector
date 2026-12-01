@@ -29,7 +29,7 @@ from core.garment_charts import (EXAMPLE_LABEL, approve_chart, catalog_variants,
 from core.garment_inspection import (ModelReviewEvidence, Review, check_scale, evaluate_garment, garment_overlay,
                                      proposal_review_issue, save_demo_garment, save_garment,
                                      simulated_garment_scale)
-from core.demo_garment_measurement import inspect_tshirt, simulated_qc
+from core.demo_garment_measurement import inspect_tshirt, inspect_trouser, simulated_qc, demo_fields
 from core.calibration import rectify
 from core.garment_models import configured_models
 from core.garment_protocol import PROTOCOLS
@@ -318,8 +318,8 @@ def _render_demo_auto_measurement(chart, active):
         state.pop("demo_auto_result", None)
         state.pop("demo_saved_id", None)
         state.demo_upload_generation = int(state.get("demo_upload_generation", 0)) + 1
-    if chart.category != "SHIRT":
-        st.error("AI Image Demo automatic measurement currently supports T-shirts only. Select a shirt standard.")
+    if chart.category not in {"SHIRT", "TROUSER"}:
+        st.error("AI Image Demo supports flat-lay shirts and trousers only.")
         return
     entries = eligible_entries(chart)
     entry_ids = {entry.id: entry for entry in entries}
@@ -330,14 +330,23 @@ def _render_demo_auto_measurement(chart, active):
                                key=f"demo_size_{active.id}")
     declared = entry_ids[selected_id]
     dimensions = {item.dimension_name: item for item in declared.specification.dimensions}
-    if not {"body_length", "chest_width"} <= set(dimensions):
-        st.error("The selected shirt standard must include body_length and chest_width.")
+    required_fields = ("body_length", "chest_width") if chart.category == "SHIRT" else ("overall_length", "flat_waist_width")
+    if not set(required_fields) <= set(dimensions):
+        st.error("Select a standard with " + " and ".join(required_fields).replace("_", " ") + ".")
+        return
+    if any(chart.protocol[name].get("basis") != "direct" for name in required_fields):
+        st.error("AI Image Demo currently uses direct, flat pixel widths only. Select a quick-test standard with Direct measurement basis (not doubled circumference).")
+        return
+    unsupported = [name for name in dimensions if name not in required_fields and name in chart.protocol]
+    if unsupported:
+        st.warning("This simple demo measures only " + ", ".join(required_fields).replace("_", " ") +
+                   ". Other selected dimensions are not automatically supported here; use a two-dimension quick-test standard.")
         return
     st.caption("Demo estimates use the selected standard for comparison. Results are never physical or production measurements.")
     upload_key = f"demo_garment_upload_{state.get('demo_upload_generation', 0)}"
-    upload = st.file_uploader("Upload shirt image", type=["png", "jpg", "jpeg"], key=upload_key)
+    upload = st.file_uploader("Upload flat-lay garment image", type=["png", "jpg", "jpeg"], key=upload_key)
     if upload is None:
-        st.info("Upload one flat-lay T-shirt image to begin.")
+        st.info("Upload one upright flat-lay shirt or trouser image to begin.")
         return
     data = upload.getvalue()
     digest = hashlib.sha256(data).hexdigest()
@@ -354,7 +363,7 @@ def _render_demo_auto_measurement(chart, active):
                           help="One operator-entered simulated scale is retained for this inspection session.")
     st.caption("Keep the same scale for images captured at the same crop and resolution. Different image sizes or crops can use different px/cm scales.")
     if st.button("Automatically Inspect", type="primary", key="demo_auto_inspect"):
-        state.demo_auto_result = (digest, inspect_tshirt(image))
+        state.demo_auto_result = (digest, inspect_tshirt(image) if chart.category == "SHIRT" else inspect_trouser(image))
         state.demo_saved_id = None
     stored = state.get("demo_auto_result")
     if not stored or stored[0] != digest:
@@ -362,10 +371,11 @@ def _render_demo_auto_measurement(chart, active):
     result = stored[1]
     st.warning("DEMO ESTIMATE — NOT PHYSICALLY VERIFIED.")
     st.subheader("Pixel estimates")
-    st.write(f"Body Length: **{result.body_length_px:.1f} pixels**" if result.body_length_px is not None
-             else "Body Length: **Unavailable**")
-    st.write(f"Chest Width: **{result.chest_width_px:.1f} pixels**" if result.chest_width_px is not None
-             else "Chest Width: **Unavailable**")
+    measured_fields = demo_fields(result)
+    for name in required_fields:
+        value = measured_fields[name][0]
+        label = name.replace("_", " ").title()
+        st.write(f"{label}: **{value:.1f} pixels**" if value is not None else f"{label}: **Unavailable**")
     cols = st.columns(2)
     cols[0].image(result.mask, caption="Garment segmentation mask", clamp=True)
     cols[1].image(cv2.cvtColor(result.preview, cv2.COLOR_BGR2RGB), caption="Automatic measurement endpoints", use_container_width=True)
@@ -373,7 +383,7 @@ def _render_demo_auto_measurement(chart, active):
         for reason in result.diagnostics["reasons"]:
             st.warning(reason)
     standard = {}
-    for key in ("body_length", "chest_width"):
+    for key in required_fields:
         dim = dimensions[key]
         standard[key] = dim.target_cm
         standard[f"{key}_lower_tolerance"] = dim.lower_tolerance_cm
@@ -387,8 +397,7 @@ def _render_demo_auto_measurement(chart, active):
              "Difference cm": (f"{qc['measurements'][key]['difference_cm']:+.2f}"
              if qc["measurements"][key]["difference_cm"] is not None else "Unavailable"),
              "Status": qc["measurements"][key]["status"]}
-            for key, label, dim in (("body_length", "Body Length", dimensions["body_length"]),
-                                    ("chest_width", "Chest Width", dimensions["chest_width"]))]
+            for key, label, dim in ((key, key.replace("_", " ").title(), dimensions[key]) for key in required_fields)]
     st.dataframe(rows, hide_index=True, use_container_width=True)
     st.write(f"Overall: **{qc['overall_status']}**")
     st.caption("Simulated QC · DEMO ESTIMATE — NOT PHYSICALLY VERIFIED.")

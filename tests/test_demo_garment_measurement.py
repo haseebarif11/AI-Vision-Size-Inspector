@@ -167,3 +167,18 @@ def test_one_fixed_scale_for_independent_pass_and_fail_images():
         result = simulated_qc(measured, 15.8, standard)
         assert result["overall_status"] == "SIMULATED " + expected
     # The fixtures differ in torso width, not in target standard or scale.
+
+
+def test_white_shirt_body_length_starts_at_neck_side_shoulder_not_chest():
+    from pathlib import Path
+    fixture = Path(__file__).resolve().parent / 'fixtures' / 'controlled_demo' / '03_WHITE_SHIRT_NECK_SHOULDER.png'
+    measured = inspect_tshirt(fixture)
+    assert measured.body_length_endpoints is not None
+    (x_top, y_top), (x_hem, y_hem) = measured.body_length_endpoints
+    # This source photo has a neck-side shoulder at the top of the garment.
+    # The old fixed 14%-of-bounding-box method started around y=178.
+    assert y_top < 65
+    assert y_hem > 1100
+    assert abs(x_top - x_hem) <= 1
+    assert measured.body_length_px > 1100
+    assert measured.chest_width_px is not None

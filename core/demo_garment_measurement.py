@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 
-METHOD = "demo-flatlay-tshirt-scanline-v1"
+METHOD = "demo-flatlay-tshirt-scanline-v2"
 
 
 @dataclass
@@ -93,7 +93,7 @@ def inspect_tshirt(image: np.ndarray | str | Path) -> DemoMeasurement:
     ys, xs = np.where(mask > 0)
     x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
     box_w, box_h = x1 - x0 + 1, y1 - y0 + 1
-    if box_h < box_w * 0.8:
+    if box_h < box_w * 0.70:
         reasons.append("The main component is not vertically oriented like a flat-lay T-shirt.")
         return _result(source, mask, None, None, None, None, reasons,
                        {"contrast_score": contrast, "threshold_lab_distance": threshold, "component_areas": areas})
@@ -154,23 +154,43 @@ def inspect_tshirt(image: np.ndarray | str | Path) -> DemoMeasurement:
         else:
             reasons.append("No stable torso-width region was found below the sleeve junctions.")
 
-    # Length uses the outer shoulder/neck-adjacent top silhouette, never the
-    # neckline opening, and a robust lower-body hem row.
-    ref_y = y0 + int(round(box_h * 0.14))
+    # Start at the *top edge* of the left neck-side shoulder rather than a
+    # fixed fraction down the garment.  The former fixed 14%-of-height row
+    # visibly shortened body length on real white T-shirt photos (e.g. its
+    # red overlay started around y=178 although the shoulder is at y=14).
+    # This is still an approximate demo POM, not a validated factory seam.
     hem_y = y1 - int(round(box_h * 0.008))
-    if hem_y <= ref_y or not np.any(mask[ref_y]) or not np.any(mask[hem_y]):
-        reasons.append("The shoulder-adjacent top reference or lower hem is not supported by the silhouette.")
+    center_x = (x0 + x1) / 2
+    shoulder_x0 = max(x0, int(round(x0 + box_w * 0.34)))
+    shoulder_x1 = min(x1, int(round(x0 + box_w * 0.47)))
+    neck_side_target_x = center_x - 0.10 * box_w
+    shoulder_candidates = []
+    for x in range(shoulder_x0, shoulder_x1 + 1):
+        col = np.flatnonzero(mask[y0:min(y1 + 1, y0 + int(box_h * 0.20)), x])
+        if not len(col):
+            continue
+        top_y = y0 + int(col[0])
+        # A small neighborhood must also belong to the garment: do not
+        # promote a lone edge pixel or one-pixel spike to a shoulder point.
+        nearby = mask[top_y:min(h, top_y + 5), max(0, x - 2):min(w, x + 3)]
+        if nearby.size and np.count_nonzero(nearby) >= 7:
+            shoulder_candidates.append((top_y, abs(x - neck_side_target_x), x))
+    if not shoulder_candidates:
+        reasons.append("A valid neck-side shoulder top point was not found.")
+    elif not np.any(mask[hem_y]):
+        reasons.append("A matching bottom hem row was not found.")
     else:
-        # Approximate a neck-adjacent high-shoulder point inside the body,
-        # keeping the vertical path clear of the neckline opening.
-        center_x = (x0 + x1) / 2
-        upper_row = np.flatnonzero(mask[ref_y])
-        target_x = center_x - 0.16 * box_w
-        upper_x = float(upper_row[np.argmin(np.abs(upper_row - target_x))])
+        # The upper silhouette's shallow minimum near the neck-side shoulder
+        # is a far more appropriate starting location than an interior row.
+        shoulder_candidates.sort()
+        ref_y, _, upper_x = shoulder_candidates[0]
         hem_row = np.flatnonzero(mask[hem_y])
         hem_x = float(hem_row[np.argmin(np.abs(hem_row - upper_x))])
-        body_points = ((upper_x, float(ref_y)), (hem_x, float(hem_y)))
-        body = float(hem_y - ref_y)
+        if hem_y <= ref_y or abs(hem_x - upper_x) > 0.06 * box_w:
+            reasons.append("Shoulder and vertically aligned hem geometry are ambiguous.")
+        else:
+            body_points = ((float(upper_x), float(ref_y)), (hem_x, float(hem_y)))
+            body = float(hem_y - ref_y)
     body = locals().get("body", None)
     chest = float(chest_points[1][0] - chest_points[0][0]) if "chest_points" in locals() else None
     return _result(source, mask, body, chest, locals().get("body_points"),
@@ -198,6 +218,170 @@ def _result(source, mask, body, chest, body_points, chest_points, reasons, diagn
     return DemoMeasurement(body, chest, body_points, chest_points, mask, preview, diagnostics)
 
 
+
+TROUSER_METHOD = "demo-flatlay-trouser-mask-v1"
+
+
+@dataclass
+class DemoTrouserMeasurement:
+    """Approximate flat-lay trouser spans, NOT manufacturer POM evidence."""
+    overall_length_px: float | None
+    flat_waist_width_px: float | None
+    overall_length_endpoints: tuple[tuple[float, float], tuple[float, float]] | None
+    flat_waist_width_endpoints: tuple[tuple[float, float], tuple[float, float]] | None
+    mask: np.ndarray
+    preview: np.ndarray
+    diagnostics: dict
+    method: str = TROUSER_METHOD
+
+    @property
+    def success(self) -> bool:
+        return self.overall_length_px is not None or self.flat_waist_width_px is not None
+
+
+def inspect_trouser(image: np.ndarray | str | Path) -> DemoTrouserMeasurement:
+    """Estimate waistband width and top-to-hem vertical length for ONE upright flat-lay trouser.
+
+    The two separate lower legs must be visible. Other POMs (seamed inseam,
+    hip, thigh, etc.) are not inferred from these coarse silhouette spans.
+    """
+    if isinstance(image, (str, Path)):
+        source = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        if source is None:
+            raise ValueError(f"Could not read image: {image}")
+    else:
+        source = np.asarray(image)
+        if source.ndim == 2:
+            source = cv2.cvtColor(source, cv2.COLOR_GRAY2BGR)
+        if source.ndim != 3 or source.shape[2] not in (3, 4) or not source.size:
+            raise ValueError("Expected a non-empty BGR/BGRA trouser image.")
+        if source.shape[2] == 4:
+            source = cv2.cvtColor(source, cv2.COLOR_BGRA2BGR)
+        source = np.ascontiguousarray(source.copy())
+
+    h, w = source.shape[:2]
+    blank = np.zeros((h, w), dtype=np.uint8)
+    reasons = []
+    border = np.concatenate((source[0], source[-1], source[:, 0], source[:, -1]))
+    lab = cv2.cvtColor(source, cv2.COLOR_BGR2LAB).astype(np.float32)
+    edge_lab = cv2.cvtColor(border.reshape((-1, 1, 3)), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+    bg = np.median(edge_lab, axis=0)
+    dist = np.linalg.norm(lab - bg, axis=2)
+    edge_spread = float(np.percentile(np.linalg.norm(edge_lab - bg, axis=1), 95))
+    otsu, _ = cv2.threshold(np.uint8(np.clip(dist, 0, 255)), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    threshold = max(6.0, min(12.0, float(otsu)), edge_spread * 2.5)
+    contrast = float(np.percentile(dist, 99) - np.median(dist))
+    if contrast < 10 or threshold >= float(np.percentile(dist, 99)):
+        reasons.append("Garment/background contrast is too low.")
+    raw = np.uint8(dist > threshold) * 255
+    k = max(3, int(round(min(h, w) * .004)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    clean = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, kernel, iterations=2)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_OPEN, kernel, iterations=1)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(clean, 8)
+    components = sorted(((int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, count)), reverse=True)
+    base_info = {"contrast_score": contrast, "threshold_lab_distance": threshold,
+                 "component_areas": [a for a, _ in components]}
+    if not components or components[0][0] < max(300, h * w * .003):
+        return _trouser_result(source, blank, None, None, None, None,
+                               reasons + ["No suitable foreground garment detected."], base_info)
+    if len(components) > 1 and components[1][0] > components[0][0] * .12:
+        return _trouser_result(source, blank, None, None, None, None,
+                               reasons + ["More than one significant foreground object detected."], base_info)
+    mask = np.uint8(labels == components[0][1]) * 255
+    cnt, _ = cv2.findContours(mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnt:
+        filled = np.zeros_like(mask)
+        cv2.drawContours(filled, cnt, -1, 255, cv2.FILLED)
+        mask = filled
+    yy, xx = np.where(mask != 0)
+    x0, x1, y0, y1 = int(xx.min()), int(xx.max()), int(yy.min()), int(yy.max())
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    base_info['bbox_xywh'] = (x0, y0, bw, bh)
+    if bh < bw * 1.15:
+        reasons.append("Trouser is not an upright, full-length flat lay or is cropped/rotated.")
+
+    # Require two visible lower legs with a substantial gap, at multiple rows;
+    # otherwise a skirt, shirt, or cropped product can be mistaken for trousers.
+    def runs(row):
+        pixels = np.flatnonzero(mask[row] > 0)
+        if not pixels.size:
+            return []
+        splits = np.flatnonzero(np.diff(pixels) > 1)
+        starts = np.r_[0, splits + 1]
+        stops = np.r_[splits, len(pixels) - 1]
+        return [(int(pixels[a]), int(pixels[b])) for a, b in zip(starts, stops)
+                if int(pixels[b]) - int(pixels[a]) + 1 >= max(4, int(bw * .07))]
+
+    leg_evidence = []
+    for frac in (.70, .78, .86, .91):
+        row = min(y1, y0 + round(bh * frac))
+        spans = runs(row)
+        if len(spans) == 2 and spans[1][0] - spans[0][1] >= max(5, int(.035 * bw)):
+            leg_evidence.append((row, spans))
+    if len(leg_evidence) < 2:
+        reasons.append("Two separate lower legs are not reliably visible; garment may be a skirt, shirt or folded trousers.")
+        return _trouser_result(source, mask, None, None, None, None, reasons, base_info)
+
+    # Search for a stable waistband scanline just below the top. The top row
+    # itself can include one stray bright pixel or a belt loop.
+    waist_candidates = []
+    upper = max(5, int(bh * .09))
+    for row in range(y0 + 2, min(y1, y0 + upper)):
+        spans = runs(row)
+        if len(spans) != 1:
+            continue
+        left, right = spans[0]
+        width = right - left + 1
+        if width >= .48 * bw:
+            waist_candidates.append((row, left, right, width))
+    if not waist_candidates:
+        reasons.append("No stable waistband edge was found near the trouser top.")
+        return _trouser_result(source, mask, None, None, None, None, reasons, base_info)
+    # First substantial full waistband row; avoids measuring the crotch or hip.
+    wy, lx, rx, waist_width = waist_candidates[0]
+    waist_pts = ((float(lx), float(wy)), (float(rx), float(wy)))
+    # Overall length is the *vertical drop* from waistband to the lowest hem.
+    # Select a top point above the image-left leg, not the crotch gap.
+    left_leg = leg_evidence[-1][1][0]
+    leg_center = (left_leg[0] + left_leg[1]) / 2
+    axis = float(min(max(leg_center, lx + 1), rx - 1))
+    if y1 <= wy + .7 * bh:
+        reasons.append("Overall trouser length could not be resolved.")
+        length_pts = None
+        length_px = None
+    else:
+        length_pts = ((axis, float(wy)), (axis, float(y1)))
+        length_px = float(y1 - wy)
+    if reasons:
+        # A shape warning may indicate the measured widths are unreliable.
+        length_pts = waist_pts = None
+        length_px = waist_width = None
+    return _trouser_result(source, mask, length_px, float(waist_width) if waist_width is not None else None,
+                           length_pts, waist_pts, reasons, {**base_info, 'leg_rows': [row for row, _ in leg_evidence]})
+
+
+def _trouser_result(source, mask, length, waist, length_pts, waist_pts, reasons, diagnostics):
+    preview = source.copy()
+    for endpoints, color in ((length_pts, (0, 0, 255)), (waist_pts, (255, 80, 0))):
+        if endpoints:
+            a, b = (tuple(int(round(x)) for x in p) for p in endpoints)
+            cv2.line(preview, a, b, color, max(2, preview.shape[1] // 500), cv2.LINE_AA)
+            cv2.circle(preview, a, 4, color, -1)
+            cv2.circle(preview, b, 4, color, -1)
+    return DemoTrouserMeasurement(length, waist, length_pts, waist_pts, mask, preview,
+                                 {**diagnostics, 'reasons': reasons,
+                                  'confidence': 'low' if reasons else 'moderate',
+                                  'quality': 'partial' if reasons else 'supported', 'method': TROUSER_METHOD})
+
+
+def demo_fields(result):
+    if isinstance(result, DemoTrouserMeasurement):
+        return {'overall_length': (result.overall_length_px, result.overall_length_endpoints),
+                'flat_waist_width': (result.flat_waist_width_px, result.flat_waist_width_endpoints)}
+    return {'body_length': (result.body_length_px, result.body_length_endpoints),
+            'chest_width': (result.chest_width_px, result.chest_width_endpoints)}
+
 def simulated_qc(result: DemoMeasurement, scale_px_per_cm: float, standard: dict) -> dict:
     """Compare independent demo pixel estimates to asymmetric size tolerances.
 
@@ -210,7 +394,7 @@ def simulated_qc(result: DemoMeasurement, scale_px_per_cm: float, standard: dict
         scale = float("nan")
     valid_scale = math.isfinite(scale) and scale > 0
     rows = {}
-    for name, pixels in (("body_length", result.body_length_px), ("chest_width", result.chest_width_px)):
+    for name, (pixels, _endpoints) in demo_fields(result).items():
         target = standard.get(name)
         common = standard.get(f"{name}_tolerance", 1.0)
         lower = standard.get(f"{name}_lower_tolerance", common)

@@ -462,18 +462,19 @@ def save_demo_garment(session, *, chart, declared, image, result, scale, operato
     """Persist demo-engine endpoints using existing SQLite and report records."""
     from core.garment_vision import Outline, Proposal
 
+    from core.demo_garment_measurement import demo_fields, DemoTrouserMeasurement
+    fields = demo_fields(result)
+    category = 'TROUSER' if isinstance(result, DemoTrouserMeasurement) else 'SHIRT'
     proposals = {}
-    for name, endpoints in (("body_length", result.body_length_endpoints),
-                            ("chest_width", result.chest_width_endpoints)):
+    for name, (_pixels, endpoints) in fields.items():
         if endpoints:
-            proposals[name] = Proposal(tuple(tuple(float(v) for v in p) for p in endpoints),
+            proposals[name] = Proposal(tuple(tuple(float(v) for v in point) for point in endpoints),
                                        provider=result.method, evidence="AUTOMATIC_GEOMETRY")
     reasons = {name: "Demo engine could not support this measurement geometry."
-               for name, value in (("body_length", result.body_length_px),
-                                   ("chest_width", result.chest_width_px)) if value is None}
-    outline = Outline(image=image, mask=result.mask, category="SHIRT", reason="",
+               for name, (value, _endpoints) in fields.items() if value is None}
+    outline = Outline(image=image, mask=result.mask, category=category, reason="",
                       warnings=["DEMO ESTIMATE — NOT PHYSICALLY VERIFIED."], version=result.method)
-    review = ModelReviewEvidence(category="SHIRT", model_configuration=result.method)
+    review = ModelReviewEvidence(category=category, model_configuration=result.method)
     return save_garment(session, chart=chart, declared=declared, original=image, outline=outline,
         view="Front", scale=scale, proposals=proposals, reviews={}, flat_confirmed=False,
         operator=operator or "Operator", batch="", source=source, camera_id=camera_id,
